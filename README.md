@@ -11,7 +11,28 @@ license: MIT
 > [!TIP] 设计哲学 · 少就是多
 > Rust + Tauri v2 原生单应用（macOS `.app` 仅约 **8.2 MiB**），后端承载 `comrak` AST 渲染、父目录监听、异步本地资源协议与跨文件全文检索引擎；前端零 UI 框架（原生 TypeScript + 原生 CSS），所有重型能力（Shiki / KaTeX / Mermaid / CodeMirror 6 + Vim）按需懒加载。
 
-## 快速开始
+## 安装与更新
+
+### macOS 一键安装（推荐）
+
+从 [GitHub Releases](https://github.com/MOHY-Li/submarine/releases) 下载最新正式版并自动完成 SHA-256 校验，安装 `/Applications/Submarine.app` 与终端命令 `sub`：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/MOHY-Li/submarine/main/scripts/install.sh | bash
+```
+
+### 检查与一键更新
+
+- **应用内更新**：点击右上角 `⚙ 偏好设置 → 检查更新`（或菜单栏 `Submarine → 检查更新…` / `⌘K` 输入「检查更新」）。应用也会在启动后按 12 小时间隔静默检测新版本，发现更新时在右上角 `⚙` 显示轻提示点，macOS 支持一键下载校验、原子替换并自动重启。
+- **终端更新**：
+
+```bash
+sub --version          # 查看当前版本
+sub update --check     # 仅检查新版本
+sub update             # 一键校验并更新到最新 Release
+```
+
+### 从源码构建与发版
 
 ```bash
 # 1. 安装前端依赖（首次）
@@ -30,6 +51,11 @@ make install
 sub README.md
 sub -s ./notes.md        # 潜望分屏模式
 sub -e ./notes.md        # 上浮编辑模式
+
+# 6. 发布新版本（同步三处版本号 → 跑测试 → 打 Tag 推送触发 GitHub Actions 全平台发版）
+make release V=0.2.1
+# 或仅同步版本号（不提交、不打 Tag）：make bump V=0.2.1
+# 或在本地构建当前版本 macOS 包并直接上传 Release：make release-local
 ```
 
 ## 核心特性
@@ -113,6 +139,7 @@ $$
 - [x] 左上「大纲 ⇄ 索引」滑动切换 + 左下固定文件库
 - [x] 声呐跨文件全文搜索、探照灯深潜与航海坐标续潜
 - [x] macOS `/Applications` 入坞安装与终端 `sub` CLI
+- [x] 语义化版本管理、应用内/CLI 一键安全自更新与 GitHub Actions 自动发版
 
 ## 开源协议 / License
 

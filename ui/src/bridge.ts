@@ -89,6 +89,19 @@ export interface SearchHit {
   after: string;
 }
 
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  notes: string;
+  assetUrl: string | null;
+  assetName: string | null;
+  checksumUrl: string | null;
+  publishedAt: string;
+  canSelfUpdate: boolean;
+}
+
 export interface SaveResponse {
   path: string;
   mtime: number;
@@ -105,6 +118,9 @@ export interface HostBridge {
   pickDocFolder(): Promise<string | null>;
   inspectPath(path: string): Promise<PathInfo>;
   listSystemFonts(): Promise<string[]>;
+  checkUpdate(): Promise<UpdateInfo>;
+  installUpdate(assetUrl: string, assetName: string, checksumUrl?: string | null): Promise<string>;
+  openExternalUrl(url: string): Promise<void>;
   showWindow(): Promise<void>;
   setWindowTitle(title: string): Promise<void>;
   onDocChange(cb: (ev: DocUpdateEvent) => void): () => void;
@@ -112,6 +128,7 @@ export interface HostBridge {
   onMenuOpenFile(cb: () => void): () => void;
   onMenuOpenFolder(cb: () => void): () => void;
   onMenuOpenSettings(cb: () => void): () => void;
+  onMenuCheckUpdate(cb: () => void): () => void;
   onDragDrop(cb: {
     onEnter: () => void;
     onLeave: () => void;
@@ -154,6 +171,26 @@ export class TauriBridge implements HostBridge {
 
   async listSystemFonts(): Promise<string[]> {
     return invoke<string[]>('list_system_fonts');
+  }
+
+  async checkUpdate(): Promise<UpdateInfo> {
+    return invoke<UpdateInfo>('check_update');
+  }
+
+  async installUpdate(
+    assetUrl: string,
+    assetName: string,
+    checksumUrl?: string | null,
+  ): Promise<string> {
+    return invoke<string>('install_update', {
+      assetUrl,
+      assetName,
+      checksumUrl: checksumUrl ?? null,
+    });
+  }
+
+  async openExternalUrl(url: string): Promise<void> {
+    return invoke<void>('open_external_url', { url });
   }
 
   async showWindow(): Promise<void> {
@@ -208,6 +245,14 @@ export class TauriBridge implements HostBridge {
   onMenuOpenSettings(cb: () => void): () => void {
     let unlisten: (() => void) | null = null;
     void listen('menu_open_settings', () => cb()).then((fn) => {
+      unlisten = fn;
+    });
+    return () => unlisten?.();
+  }
+
+  onMenuCheckUpdate(cb: () => void): () => void {
+    let unlisten: (() => void) | null = null;
+    void listen('menu_check_update', () => cb()).then((fn) => {
       unlisten = fn;
     });
     return () => unlisten?.();

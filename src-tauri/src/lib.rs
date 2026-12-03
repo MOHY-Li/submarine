@@ -1,4 +1,5 @@
 mod render;
+mod updater;
 mod watcher;
 
 use std::collections::HashSet;
@@ -650,6 +651,46 @@ async fn list_system_fonts() -> Result<Vec<String>, String> {
         .map_err(|e| format!("读取系统字体失败: {e}"))
 }
 
+#[tauri::command]
+async fn check_update() -> Result<updater::UpdateInfo, String> {
+    tokio::task::spawn_blocking(|| updater::check_latest_release(VERSION))
+        .await
+        .map_err(|e| format!("检查更新任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn install_update(
+    app: AppHandle,
+    asset_url: String,
+    asset_name: String,
+    checksum_url: Option<String>,
+) -> Result<String, String> {
+    let target = tokio::task::spawn_blocking(move || {
+        updater::install_update_blocking(&asset_url, &asset_name, checksum_url.as_deref())
+    })
+    .await
+    .map_err(|e| format!("更新安装任务异常: {e}"))??;
+
+    #[cfg(target_os = "macos")]
+    {
+        updater::schedule_macos_relaunch(&target);
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            handle.exit(0);
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
+
+    Ok(target.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    updater::open_external_url(&url)
+}
+
 #[cfg(target_os = "macos")]
 fn collect_system_fonts() -> Vec<String> {
     use std::collections::BTreeSet;
@@ -1042,6 +1083,8 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry
         .accelerator("CmdOrCtrl+,")
         .build(app)?;
 
+    let check_update_item = MenuItemBuilder::with_id("check_update", "检查更新…").build(app)?;
+
     let file_menu = SubmenuBuilder::new(app, "文件")
         .item(&open_item)
         .item(&open_folder_item)
@@ -1070,6 +1113,7 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry
     {
         let app_menu = SubmenuBuilder::new(app, "Submarine")
             .item(&PredefinedMenuItem::about(app, Some("关于潜水艇"), None)?)
+            .item(&check_update_item)
             .separator()
             .item(&settings_item)
             .separator()
@@ -1087,6 +1131,7 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry
         .item(&open_item)
         .item(&open_folder_item)
         .item(&settings_item)
+        .item(&check_update_item)
         .separator()
         .item(&PredefinedMenuItem::close_window(app, Some("关闭窗口"))?)
         .build()?;
@@ -1189,6 +1234,9 @@ pub fn run() {
                 "open_settings" => {
                     let _ = app_handle.emit("menu_open_settings", ());
                 }
+                "check_update" => {
+                    let _ = app_handle.emit("menu_check_update", ());
+                }
                 _ => {}
             });
 
@@ -1220,7 +1268,10 @@ pub fn run() {
             pick_doc_file,
             pick_doc_folder,
             inspect_path,
-            list_system_fonts
+            list_system_fonts,
+            check_update,
+            install_update,
+            open_external_url
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Submarine app");

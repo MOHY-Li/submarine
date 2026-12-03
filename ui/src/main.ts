@@ -8,6 +8,7 @@ import {
   type DocPayload,
   type RenderedDoc,
   type SearchHit,
+  type UpdateInfo,
 } from './bridge';
 import { EnhancementScheduler, prewarmHighlighter } from './enhance';
 import {
@@ -37,7 +38,6 @@ import {
   themeKindOf,
   type ContentWidth,
   type DocNavTab,
-  type FontStyle,
   type LibraryItem,
   type ThemeChoice,
   type ViewMode,
@@ -66,6 +66,13 @@ const elBtnSettings = $<HTMLButtonElement>('btn-settings');
 const elSettingsDialog = $<HTMLDialogElement>('settings-dialog');
 const elBtnSettingsClose = $<HTMLButtonElement>('btn-settings-close');
 const elBtnResetPrefs = $<HTMLButtonElement>('btn-reset-prefs');
+const elSettingsVersion = $<HTMLElement>('settings-version');
+const elBtnCheckUpdate = $<HTMLButtonElement>('btn-check-update');
+const elUpdateBanner = $<HTMLElement>('update-banner');
+const elUpdateBannerTitle = $<HTMLElement>('update-banner-title');
+const elUpdateBannerDesc = $<HTMLElement>('update-banner-desc');
+const elBtnInstallUpdate = $<HTMLButtonElement>('btn-install-update');
+const elBtnOpenRelease = $<HTMLButtonElement>('btn-open-release');
 const elSetBodyFontSelect = $<HTMLSelectElement>('set-body-font-select');
 const elSetMonoFontSelect = $<HTMLSelectElement>('set-mono-font-select');
 const elSetLigatures = $<HTMLInputElement>('set-ligatures');
@@ -162,6 +169,9 @@ let sonarTimer: number | null = null;
 let sonarSeq = 0;
 let sonarHits: SearchHit[] = [];
 let sonarSelected = 0;
+let latestUpdateInfo: UpdateInfo | null = null;
+let checkingUpdate = false;
+let installingUpdate = false;
 let lastKeyG = 0;
 
 // Logical order for ⌘[ (dive) / ⌘] (surface): preview -> split -> edit
@@ -860,6 +870,9 @@ async function loadDocument(
   if (doc.config.platform) {
     document.documentElement.dataset.platform = doc.config.platform;
   }
+  if (doc.config.version) {
+    elSettingsVersion.textContent = `潜水艇 · Submarine v${doc.config.version}`;
+  }
 
   if (pushHistory && !doc.readonly) {
     if (state.history[state.historyIndex] !== doc.path) {
@@ -1138,6 +1151,22 @@ const PREFERRED_MONO_FONTS = [
   'Consolas',
 ];
 
+const BODY_FONT_PRESETS: Array<{ value: string; label: string }> = [
+  { value: 'preset:sans', label: '现代无衬线' },
+  { value: 'preset:serif', label: '书卷衬线' },
+  { value: 'preset:kai', label: '楷体手札' },
+  { value: 'preset:maple', label: 'Maple Mono' },
+  { value: 'preset:mono', label: '等宽极客' },
+];
+
+function currentBodyFontSelectValue(): string {
+  if (state.font === 'custom' && state.bodyFontCustom) {
+    return state.bodyFontCustom;
+  }
+  const preset = state.font === 'custom' ? 'sans' : state.font;
+  return `preset:${preset}`;
+}
+
 function fillFontSelect(
   select: HTMLSelectElement,
   defaultLabel: string,
@@ -1145,12 +1174,27 @@ function fillFontSelect(
   preferred: string[],
   installed: string[],
   selectedVal: string,
+  presets?: Array<{ value: string; label: string }>,
 ): void {
   select.innerHTML = '';
-  const defOpt = document.createElement('option');
-  defOpt.value = defaultVal;
-  defOpt.textContent = defaultLabel;
-  select.appendChild(defOpt);
+  const presetSet = new Set<string>();
+  if (presets && presets.length > 0) {
+    const grpPresets = document.createElement('optgroup');
+    grpPresets.label = '排印预设';
+    for (const p of presets) {
+      presetSet.add(p.value);
+      const opt = document.createElement('option');
+      opt.value = p.value;
+      opt.textContent = p.label;
+      grpPresets.appendChild(opt);
+    }
+    select.appendChild(grpPresets);
+  } else {
+    const defOpt = document.createElement('option');
+    defOpt.value = defaultVal;
+    defOpt.textContent = defaultLabel;
+    select.appendChild(defOpt);
+  }
 
   const installedSet = new Set(installed);
   const featured = preferred.filter((f) => installedSet.has(f));
@@ -1178,7 +1222,12 @@ function fillFontSelect(
     select.appendChild(grpAll);
   }
 
-  if (selectedVal && selectedVal !== defaultVal && !installedSet.has(selectedVal)) {
+  if (
+    selectedVal &&
+    selectedVal !== defaultVal &&
+    !presetSet.has(selectedVal) &&
+    !installedSet.has(selectedVal)
+  ) {
     const customOpt = document.createElement('option');
     customOpt.value = selectedVal;
     customOpt.textContent = selectedVal;
@@ -1197,11 +1246,12 @@ async function ensureSystemFontsLoaded(): Promise<void> {
   }
   fillFontSelect(
     elSetBodyFontSelect,
-    '跟随下方预设',
-    '',
+    '现代无衬线',
+    'preset:sans',
     PREFERRED_BODY_FONTS,
     cachedSystemFonts,
-    state.font === 'custom' ? state.bodyFontCustom : '',
+    currentBodyFontSelectValue(),
+    BODY_FONT_PRESETS,
   );
   fillFontSelect(
     elSetMonoFontSelect,
@@ -1220,21 +1270,19 @@ function syncSettingsControls(): void {
   elSettingsDialog.querySelectorAll<HTMLElement>('.seg-control').forEach((group) => {
     const key = group.dataset.seg;
     const currentVal =
-      key === 'font'
-        ? state.font
-        : key === 'width'
-          ? state.width
-          : key === 'lineHeight'
-            ? String(state.lineHeight)
-            : key === 'autoSaveDelay'
-              ? String(state.autoSaveDelay)
-              : '';
+      key === 'width'
+        ? state.width
+        : key === 'lineHeight'
+          ? String(state.lineHeight)
+          : key === 'autoSaveDelay'
+            ? String(state.autoSaveDelay)
+            : '';
     group.querySelectorAll<HTMLButtonElement>('button').forEach((btn) => {
       btn.classList.toggle('is-active', btn.dataset.val === currentVal);
     });
   });
 
-  elSetBodyFontSelect.value = state.font === 'custom' ? state.bodyFontCustom : '';
+  elSetBodyFontSelect.value = currentBodyFontSelectValue();
   elSetMonoFontSelect.value = state.monoFont || 'auto';
   elSetLigatures.checked = state.fontLigatures;
   elSetFontSize.value = String(state.fontSize);
@@ -1247,10 +1295,90 @@ function syncSettingsControls(): void {
   elSetSpotlight.checked = state.spotlight;
 }
 
+function renderUpdateBanner(): void {
+  const info = latestUpdateInfo;
+  if (!info || !info.hasUpdate) {
+    elUpdateBanner.hidden = true;
+    elBtnSettings.classList.remove('has-update');
+    return;
+  }
+  elBtnSettings.classList.add('has-update');
+  elUpdateBannerTitle.textContent = `发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}）`;
+  const firstNote = info.notes
+    .split('\n')
+    .map((l) => l.replace(/^[#*\-\s]+/, '').trim())
+    .find((l) => l.length > 0);
+  elUpdateBannerDesc.textContent = firstNote || '点击右侧按钮即可自动校验并替换更新，重启后自动续潜。';
+  elBtnInstallUpdate.hidden = !(info.canSelfUpdate && info.assetUrl && info.assetName);
+  elUpdateBanner.hidden = false;
+}
+
+async function runUpdateCheck(interactive: boolean): Promise<void> {
+  if (checkingUpdate) return;
+  checkingUpdate = true;
+  if (interactive) {
+    elBtnCheckUpdate.disabled = true;
+    elBtnCheckUpdate.textContent = '检查中…';
+  }
+  try {
+    const info = await bridge.checkUpdate();
+    try {
+      localStorage.setItem('submarine.lastUpdateCheck', String(Date.now()));
+    } catch {
+      // Ignore storage failures.
+    }
+    latestUpdateInfo = info;
+    renderUpdateBanner();
+    if (info.hasUpdate) {
+      if (interactive) {
+        if (!elSettingsDialog.open) openSettings('appearance');
+        showToast(`发现新版本 v${info.latestVersion}`, 2400);
+      } else {
+        showToast(`发现新版本 v${info.latestVersion}，打开设置 (⌘,) 可一键更新`, 3800);
+      }
+    } else if (interactive) {
+      showToast(`当前已是最新版本 v${info.currentVersion}`, 2000);
+    }
+  } catch (err) {
+    if (interactive) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(`检查更新失败: ${msg}`, 3200);
+    }
+  } finally {
+    checkingUpdate = false;
+    elBtnCheckUpdate.disabled = false;
+    elBtnCheckUpdate.textContent = '检查更新';
+  }
+}
+
+async function runInstallUpdate(): Promise<void> {
+  const info = latestUpdateInfo;
+  if (!info || !info.assetUrl || !info.assetName || installingUpdate) return;
+  installingUpdate = true;
+  elBtnInstallUpdate.disabled = true;
+  elBtnInstallUpdate.textContent = '下载并校验中…';
+  try {
+    persistCurrentDepth();
+    if (state.dirty && !state.readonly) {
+      await flushAutoSave(true);
+    }
+    await bridge.installUpdate(info.assetUrl, info.assetName, info.checksumUrl);
+    elBtnInstallUpdate.textContent = '正在重启…';
+    showToast(`已安装 v${info.latestVersion}，正在重启潜水艇…`, 3000);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast(`更新失败: ${msg}`, 4000);
+    elBtnInstallUpdate.disabled = false;
+    elBtnInstallUpdate.textContent = '立即更新';
+    installingUpdate = false;
+  }
+}
+
 function openSettings(tab: SettingsTab = 'appearance'): void {
   if (palette.isOpen()) palette.close();
   if (elSonarDialog.open) elSonarDialog.close();
   syncSettingsControls();
+  renderUpdateBanner();
   void ensureSystemFontsLoaded().then(() => syncSettingsControls());
   setSettingsTab(tab);
   if (!elSettingsDialog.open) {
@@ -1281,12 +1409,7 @@ function bindSettingsControls(): void {
     group.querySelectorAll<HTMLButtonElement>('button').forEach((btn) => {
       btn.addEventListener('click', () => {
         const val = btn.dataset.val ?? '';
-        if (
-          key === 'font' &&
-          (val === 'sans' || val === 'serif' || val === 'kai' || val === 'maple' || val === 'mono')
-        ) {
-          state.font = val as FontStyle;
-        } else if (key === 'width' && (val === 'classic' || val === 'wide' || val === 'full')) {
+        if (key === 'width' && (val === 'classic' || val === 'wide' || val === 'full')) {
           state.width = val as ContentWidth;
         } else if (key === 'lineHeight') {
           const n = Number(val);
@@ -1303,10 +1426,21 @@ function bindSettingsControls(): void {
 
   elSetBodyFontSelect.addEventListener('change', () => {
     const val = elSetBodyFontSelect.value.trim();
-    if (val) {
+    if (val.startsWith('preset:')) {
+      const preset = val.slice('preset:'.length);
+      if (
+        preset === 'sans' ||
+        preset === 'serif' ||
+        preset === 'kai' ||
+        preset === 'maple' ||
+        preset === 'mono'
+      ) {
+        state.font = preset;
+      }
+    } else if (val) {
       state.font = 'custom';
       state.bodyFontCustom = val;
-    } else if (state.font === 'custom') {
+    } else {
       state.font = 'sans';
     }
     applyVisualPrefs(state);
@@ -1359,6 +1493,21 @@ function bindSettingsControls(): void {
 
   elSetSpotlight.addEventListener('change', () => {
     toggleSpotlight(elSetSpotlight.checked);
+  });
+
+  elBtnCheckUpdate.addEventListener('click', () => {
+    void runUpdateCheck(true);
+  });
+
+  elBtnInstallUpdate.addEventListener('click', () => {
+    void runInstallUpdate();
+  });
+
+  elBtnOpenRelease.addEventListener('click', () => {
+    const url = latestUpdateInfo?.releaseUrl || 'https://github.com/MOHY-Li/submarine/releases';
+    void bridge.openExternalUrl(url).catch(() => {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    });
   });
 
   elBtnResetPrefs.addEventListener('click', () => {
@@ -1645,7 +1794,7 @@ async function openCommandPalette(): Promise<void> {
     },
     {
       group: '潜艇主题与排印',
-      label: state.width === 'classic' ? '切换为舒展栏宽 (860px)' : '切换为经典阅读栏宽 (720px)',
+      label: state.width === 'classic' ? '切换为舒展阅读栏宽' : '切换为经典阅读栏宽',
       keywords: 'width layout',
       run: () => {
         state.width = state.width === 'classic' ? 'wide' : 'classic';
@@ -1699,6 +1848,12 @@ async function openCommandPalette(): Promise<void> {
       sub: '⌘⇧E / f',
       keywords: 'files tree directory',
       run: () => toggleFilesSection(),
+    },
+    {
+      group: '导航与导出',
+      label: '检查更新（GitHub Releases）',
+      keywords: 'update upgrade version release check',
+      run: () => void runUpdateCheck(true),
     },
     {
       group: '导航与导出',
@@ -2512,6 +2667,23 @@ async function bootstrap(): Promise<void> {
   bridge.onMenuOpenSettings(() => {
     openSettings('appearance');
   });
+
+  bridge.onMenuCheckUpdate(() => {
+    openSettings('appearance');
+    void runUpdateCheck(true);
+  });
+
+  // 静默后台检查更新（启动 4s 后执行，最多每 12 小时一次，离线静默无打扰）
+  window.setTimeout(() => {
+    try {
+      const last = Number(localStorage.getItem('submarine.lastUpdateCheck') || '0');
+      if (Date.now() - last >= 12 * 60 * 60 * 1000) {
+        void runUpdateCheck(false);
+      }
+    } catch {
+      // Ignore.
+    }
+  }, 4000);
 
   bridge.onDragDrop({
     onEnter: () => {

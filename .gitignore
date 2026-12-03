@@ -2,5 +2,6 @@
 /src-tauri/gen/schemas
 /ui/node_modules
 /ui/dist
+/release-dist
 .DS_Store
 *.log

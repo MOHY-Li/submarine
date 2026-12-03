@@ -2,17 +2,282 @@
 set -euo pipefail
 
 APP="/Applications/Submarine.app"
-if [[ ! -d "$APP" ]]; then
-  echo "Submarine.app not found at $APP" >&2
-  exit 1
-fi
+REPO="MOHY-Li/submarine"
+API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+
+current_version() {
+  local plist="$APP/Contents/Info.plist"
+  if [[ -f "$plist" ]] && [[ -x /usr/libexec/PlistBuddy ]]; then
+    /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist" 2>/dev/null || echo "0.0.0"
+  else
+    echo "0.0.0"
+  fi
+}
+
+detect_arch() {
+  case "$(uname -m)" in
+    arm64|aarch64) echo "arm64" ;;
+    x86_64|amd64)  echo "x64" ;;
+    *)             uname -m ;;
+  esac
+}
+
+version_gt() {
+  local a="${1#v}" b="${2#v}"
+  a="${a#V}"; b="${b#V}"
+  a="${a%%[-+]*}"; b="${b%%[-+]*}"
+  local IFS=.
+  local -a va=($a) vb=($b)
+  local i ai bi
+  for i in 0 1 2; do
+    ai="${va[$i]:-0}"
+    bi="${vb[$i]:-0}"
+    if (( 10#$ai > 10#$bi )); then return 0; fi
+    if (( 10#$ai < 10#$bi )); then return 1; fi
+  done
+  return 1
+}
+
+is_trusted_url() {
+  case "$1" in
+    https://github.com/MOHY-Li/submarine/*|\
+    https://objects.githubusercontent.com/*|\
+    https://release-assets.githubusercontent.com/*)
+      return 0 ;;
+    *)
+      return 1 ;;
+  esac
+}
+
+parse_release_meta() {
+  local json_file="$1"
+  local suffix="$2"
+  /usr/bin/osascript -l JavaScript - "$json_file" "$suffix" <<'JXA'
+ObjC.import('Foundation');
+function run(argv) {
+  var raw = $.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, null);
+  if (!raw || raw.isNil()) return 'ERR\t无法读取 Release 数据';
+  var data = JSON.parse(raw.js);
+  if (data.message) return 'ERR\t' + data.message;
+  var tag = String(data.tag_name || '');
+  var ver = tag.replace(/^[vV]/, '');
+  var html = String(data.html_url || '');
+  var suffix = argv[1];
+  var assetName = '';
+  var assetUrl = '';
+  var sumUrl = '';
+  var assets = data.assets || [];
+  for (var i = 0; i < assets.length; i++) {
+    var a = assets[i];
+    var name = String(a.name || '');
+    var url = String(a.browser_download_url || '');
+    if (name.endsWith(suffix)) {
+      assetName = name;
+      assetUrl = url;
+    } else if (name === 'SHA256SUMS.txt') {
+      sumUrl = url;
+    }
+  }
+  return ['OK', tag, ver, assetName, assetUrl, sumUrl, html].join('\t');
+}
+JXA
+}
+
+cmd_version() {
+  local ver arch
+  ver="$(current_version)"
+  arch="$(detect_arch)"
+  if [[ -d "$APP" ]]; then
+    echo "Submarine (潜水艇) v${ver} (macos-${arch})"
+  else
+    echo "Submarine.app 未安装在 $APP" >&2
+    exit 1
+  fi
+}
+
+cmd_update() {
+  local check_only=0 force=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --check|-c) check_only=1 ;;
+      --force|-f) force=1 ;;
+      -h|--help)
+        cat <<'EOF'
+用法: sub update [--check] [--force]
+  --check, -c  仅检查是否有新版本，不下载安装
+  --force, -f  即使已是最新版本也强制重新下载安装
+EOF
+        return 0
+        ;;
+      *)
+        echo "未知参数: $1（运行 sub update --help 查看用法）" >&2
+        return 1
+        ;;
+    esac
+    shift
+  done
+
+  local cur arch suffix tmp json_file parsed
+  cur="$(current_version)"
+  arch="$(detect_arch)"
+  suffix="macos-${arch}.tar.gz"
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/submarine-update.XXXXXX")"
+  trap 'rm -rf "$tmp"' EXIT
+
+  json_file="$tmp/release.json"
+  echo "正在检查 ${REPO} 最新版本（当前 v${cur} · macos-${arch}）…"
+  if ! curl -fsSL --max-time 15 \
+    -H "Accept: application/vnd.github+json" \
+    -H "User-Agent: Submarine-CLI/${cur}" \
+    -o "$json_file" "$API_URL"; then
+    echo "错误: 无法连接 GitHub Releases，请检查网络" >&2
+    return 1
+  fi
+
+  parsed="$(parse_release_meta "$json_file" "$suffix")"
+  local status tag latest asset_name asset_url sum_url html_url
+  IFS=$'\t' read -r status tag latest asset_name asset_url sum_url html_url <<<"$parsed"
+
+  if [[ "$status" != "OK" ]]; then
+    echo "错误: GitHub API 返回异常: ${tag:-unknown}" >&2
+    return 1
+  fi
+
+  if [[ -z "$latest" ]]; then
+    echo "错误: Release 缺少版本号" >&2
+    return 1
+  fi
+
+  if ! version_gt "$latest" "$cur"; then
+    if [[ "$force" -eq 0 ]]; then
+      echo "✓ 已是最新版本 v${cur}（最新 Release: ${tag}）"
+      return 0
+    fi
+    echo "强制重新安装 ${tag}…"
+  else
+    echo "发现新版本: v${cur} → v${latest}"
+  fi
+
+  if [[ "$check_only" -eq 1 ]]; then
+    echo "Release 页面: ${html_url}"
+    echo "运行 sub update 即可一键更新。"
+    return 0
+  fi
+
+  if [[ -z "$asset_url" || -z "$asset_name" ]]; then
+    echo "未找到适用于 macos-${arch} 的安装包，请前往下载: ${html_url}" >&2
+    return 1
+  fi
+  if ! is_trusted_url "$asset_url"; then
+    echo "错误: 拒绝从非官方地址下载: ${asset_url}" >&2
+    return 1
+  fi
+
+  local tarball="$tmp/$asset_name"
+  echo "正在下载 ${asset_name}…"
+  curl -fL --progress-bar --max-time 180 -o "$tarball" "$asset_url"
+
+  if [[ -n "$sum_url" ]]; then
+    if ! is_trusted_url "$sum_url"; then
+      echo "错误: 拒绝从非官方地址下载校验文件" >&2
+      return 1
+    fi
+    local sums_file="$tmp/SHA256SUMS.txt"
+    curl -fsSL --max-time 20 -o "$sums_file" "$sum_url"
+    local expected actual
+    expected="$(awk -v name="$asset_name" '{
+      f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f);
+      if (f == name) { print tolower($1); exit }
+    }' "$sums_file")"
+    if [[ -z "$expected" ]]; then
+      echo "错误: SHA256SUMS.txt 中未找到 ${asset_name} 的校验值，已中止安装" >&2
+      return 1
+    fi
+    actual="$(shasum -a 256 "$tarball" | awk '{print tolower($1)}')"
+    if [[ "$actual" != "$expected" ]]; then
+      echo "错误: SHA-256 校验失败（预期 ${expected}，实际 ${actual}）" >&2
+      return 1
+    fi
+    echo "✓ SHA-256 校验通过"
+  fi
+
+  local extract_dir="$tmp/extract"
+  mkdir -p "$extract_dir"
+  tar -xzf "$tarball" -C "$extract_dir"
+
+  local new_app="$extract_dir/Submarine.app"
+  if [[ ! -x "$new_app/Contents/MacOS/submarine" ]]; then
+    echo "错误: 更新包结构无效，未找到 Submarine.app" >&2
+    return 1
+  fi
+
+  xattr -cr "$new_app" 2>/dev/null || true
+  if ! codesign -v --deep --strict "$new_app" 2>/dev/null; then
+    codesign --force --deep --sign - "$new_app" >/dev/null 2>&1 || true
+  fi
+
+  local was_running=0
+  if pgrep -f "Submarine.app/Contents/MacOS/submarine" >/dev/null 2>&1; then
+    was_running=1
+    pkill -TERM -f "Submarine.app/Contents/MacOS/submarine" 2>/dev/null || true
+    for _ in $(seq 1 30); do
+      pgrep -f "Submarine.app/Contents/MacOS/submarine" >/dev/null 2>&1 || break
+      sleep 0.1
+    done
+  fi
+
+  local backup_app="${APP}.updating-bak"
+  rm -rf "$backup_app"
+  local had_old=0
+  if [[ -d "$APP" ]]; then
+    had_old=1
+    mv "$APP" "$backup_app"
+  fi
+
+  if ditto "$new_app" "$APP"; then
+    [[ "$had_old" -eq 1 ]] && rm -rf "$backup_app"
+  else
+    rm -rf "$APP"
+    [[ "$had_old" -eq 1 ]] && mv "$backup_app" "$APP"
+    echo "错误: 安装新版失败，已回滚原版本" >&2
+    return 1
+  fi
+
+  # Best-effort refresh ~/.local/bin/sub from matching release tag
+  local cli_target="$HOME/.local/bin/sub"
+  local cli_url="https://raw.githubusercontent.com/${REPO}/${tag}/scripts/sub"
+  if curl -fsSL --max-time 15 -o "$tmp/sub" "$cli_url" 2>/dev/null && bash -n "$tmp/sub" 2>/dev/null; then
+    mkdir -p "$(dirname "$cli_target")"
+    install -m 755 "$tmp/sub" "$cli_target"
+  fi
+
+  echo "✓ 已更新到 Submarine v${latest}"
+  if [[ "$was_running" -eq 1 ]]; then
+    open -a "$APP"
+    echo "已自动重启潜水艇。"
+  fi
+}
 
 if [[ $# -eq 0 ]]; then
+  if [[ ! -d "$APP" ]]; then
+    echo "Submarine.app not found at $APP" >&2
+    exit 1
+  fi
   exec open -a "$APP"
 fi
 
-if [[ "$1" == "-h" || "$1" == "--help" ]]; then
-  cat <<'EOF'
+case "$1" in
+  -v|--version|version)
+    cmd_version
+    exit 0
+    ;;
+  update|upgrade)
+    shift
+    cmd_update "$@"
+    exit $?
+    ;;
+  -h|--help)
+    cat <<'EOF'
 Submarine (潜水艇) — Markdown 阅读与编辑器
 
 用法:
@@ -21,8 +286,16 @@ Submarine (潜水艇) — Markdown 阅读与编辑器
   sub -s <file.md>         潜望分屏模式打开
   sub -e <file.md>         上浮编辑模式打开
   sub --theme abyss <file> 指定主题（auto / abyss / surface / logbook / trench）
+  sub -v, --version        查看当前版本
+  sub update [--check]     检查并从 GitHub Releases 一键更新
 EOF
-  exit 0
+    exit 0
+    ;;
+esac
+
+if [[ ! -d "$APP" ]]; then
+  echo "Submarine.app not found at $APP（可运行 sub update 安装最新版本）" >&2
+  exit 1
 fi
 
 resolve_abs() {

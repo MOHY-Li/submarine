@@ -233,6 +233,17 @@
         </div>
 
         <div class="settings-body">
+          <div id="update-banner" class="update-banner" hidden>
+            <div class="update-banner-main">
+              <strong id="update-banner-title">发现新版本</strong>
+              <p id="update-banner-desc"></p>
+            </div>
+            <div class="update-banner-actions">
+              <button id="btn-install-update" class="pill-btn accent" type="button" hidden>立即更新</button>
+              <button id="btn-open-release" class="pill-btn" type="button">查看 Release</button>
+            </div>
+          </div>
+
           <!-- Tab 1: 外观与排印 -->
           <section class="settings-panel" data-panel="appearance">
             <div class="set-group">
@@ -261,23 +272,20 @@
               </div>
             </div>
 
-            <div class="set-row set-row-stack">
-              <div class="set-row-head">
-                <div class="set-label">
-                  <span>正文字体</span>
-                  <small>预设排印风格，或直接选择本机已安装字体（含 Maple Mono NF CN）</small>
-                </div>
-                <select id="set-body-font-select" class="font-select" aria-label="本机正文字体">
-                  <option value="">跟随下方预设</option>
-                </select>
+            <div class="set-row">
+              <div class="set-label">
+                <span>正文字体</span>
+                <small>可切换排印预设或本机已安装字体（含 Maple Mono NF CN）</small>
               </div>
-              <div class="seg-control seg-wrap" data-seg="font">
-                <button type="button" data-val="sans">现代无衬线</button>
-                <button type="button" data-val="serif">书卷衬线</button>
-                <button type="button" data-val="kai">楷体手札</button>
-                <button type="button" data-val="maple">Maple Mono</button>
-                <button type="button" data-val="mono">等宽极客</button>
-              </div>
+              <select id="set-body-font-select" class="font-select" aria-label="正文字体">
+                <optgroup label="排印预设">
+                  <option value="preset:sans">现代无衬线</option>
+                  <option value="preset:serif">书卷衬线</option>
+                  <option value="preset:kai">楷体手札</option>
+                  <option value="preset:maple">Maple Mono</option>
+                  <option value="preset:mono">等宽极客</option>
+                </optgroup>
+              </select>
             </div>
 
             <div class="set-row">
@@ -329,9 +337,9 @@
                 <small>正文居中最大宽度</small>
               </div>
               <div class="seg-control" data-seg="width">
-                <button type="button" data-val="classic">经典 720</button>
-                <button type="button" data-val="wide">舒展 860</button>
-                <button type="button" data-val="full">全宽 1020</button>
+                <button type="button" data-val="classic">经典</button>
+                <button type="button" data-val="wide">舒展</button>
+                <button type="button" data-val="full">全宽</button>
               </div>
             </div>
           </section>
@@ -449,7 +457,10 @@
 
         <div class="settings-footer">
           <span id="settings-version" class="settings-version">潜水艇 · Submarine v0.2.0</span>
-          <button id="btn-reset-prefs" class="pill-btn" type="button">恢复默认</button>
+          <div class="settings-footer-actions">
+            <button id="btn-check-update" class="pill-btn" type="button">检查更新</button>
+            <button id="btn-reset-prefs" class="pill-btn" type="button">恢复默认</button>
+          </div>
         </div>
       </div>
     </dialog>

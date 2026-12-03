@@ -1,4 +1,4 @@
-.PHONY: dev ui app install test clean
+.PHONY: dev ui app install test bump release release-local clean
 
 ui:
 	cd ui && npm run build
@@ -25,5 +25,16 @@ test:
 	cargo test --manifest-path src-tauri/Cargo.toml
 	cd ui && npm run typecheck
 
+bump:
+	@if [ -z "$(V)" ]; then echo "用法: make bump V=0.2.1" >&2; exit 1; fi
+	./scripts/bump.sh "$(V)"
+
+release:
+	@if [ -z "$(V)" ]; then echo "用法: make release V=0.2.1" >&2; exit 1; fi
+	./scripts/release.sh "$(V)"
+
+release-local:
+	./scripts/release.sh --local
+
 clean:
-	rm -rf src-tauri/target ui/dist
+	rm -rf src-tauri/target ui/dist release-dist
