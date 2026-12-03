@@ -583,14 +583,40 @@ fn is_broad_system_dir(path: &Path) -> bool {
     if path.parent().is_none() {
         return true;
     }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    if let Some(parent) = path.parent() {
+        if parent.parent().is_none() {
+            if let Some(top) = path.file_name().and_then(|n| n.to_str()) {
+                let lower = top.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "windows"
+                        | "program files"
+                        | "program files (x86)"
+                        | "programdata"
+                        | "$recycle.bin"
+                        | "system volume information"
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    let home_env = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    if let Some(home) = home_env.map(PathBuf::from) {
         let home_norm = normalize_path(&home);
         if path == home_norm {
             return true;
         }
-        // Avoid scanning top-level macOS TCC folders directly as a broad root.
-        for tcc_dir in ["Library", "Pictures", "Movies", "Music", "Applications"] {
-            if path == home_norm.join(tcc_dir) {
+        // Avoid scanning top-level macOS TCC / Windows AppData folders directly as a broad root.
+        for guarded in [
+            "Library",
+            "Pictures",
+            "Movies",
+            "Music",
+            "Applications",
+            "AppData",
+        ] {
+            if path == home_norm.join(guarded) {
                 return true;
             }
         }
@@ -680,7 +706,16 @@ async fn install_update(
             handle.exit(0);
         });
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        updater::schedule_windows_relaunch(&target);
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            handle.exit(0);
+        });
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = app;
 
     Ok(target.to_string_lossy().into_owned())
@@ -771,7 +806,105 @@ fn collect_system_fonts() -> Vec<String> {
     set.into_iter().collect()
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(any(target_os = "windows", test))]
+fn parse_windows_reg_fonts(raw: &str) -> Vec<String> {
+    use std::collections::BTreeSet;
+    const STYLE_SUFFIXES: &[&str] = &[
+        "regular",
+        "bold",
+        "italic",
+        "oblique",
+        "light",
+        "medium",
+        "semibold",
+        "semilight",
+        "demibold",
+        "extrabold",
+        "extralight",
+        "ultralight",
+        "black",
+        "heavy",
+        "thin",
+        "condensed",
+        "narrow",
+        "normal",
+    ];
+    let mut set = BTreeSet::new();
+    for line in raw.lines() {
+        let Some((left, _)) = line.split_once("REG_SZ") else {
+            continue;
+        };
+        let mut entry = left.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        // Strip trailing "(TrueType)", "(OpenType)", "(All res)", etc.
+        if let Some(paren_idx) = entry.rfind('(') {
+            if entry.ends_with(')') {
+                entry = entry[..paren_idx].trim();
+            }
+        }
+        for part in entry.split('&') {
+            let mut words: Vec<&str> = part.split_whitespace().collect();
+            while words.len() > 1 {
+                let last = words.last().unwrap().to_ascii_lowercase();
+                if STYLE_SUFFIXES.contains(&last.as_str()) {
+                    words.pop();
+                } else {
+                    break;
+                }
+            }
+            let family = words.join(" ");
+            if !family.is_empty() && !family.starts_with('@') {
+                set.insert(family);
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+#[cfg(target_os = "windows")]
+fn collect_system_fonts() -> Vec<String> {
+    use std::collections::BTreeSet;
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut set = BTreeSet::new();
+    for key in [
+        r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
+        r"HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
+    ] {
+        if let Ok(out) = std::process::Command::new("reg")
+            .args(["query", key])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                for f in parse_windows_reg_fonts(&raw) {
+                    set.insert(f);
+                }
+            }
+        }
+    }
+    if set.is_empty() {
+        return vec![
+            "Maple Mono NF CN",
+            "JetBrains Mono",
+            "Cascadia Code",
+            "Microsoft YaHei UI",
+            "Segoe UI",
+            "Georgia",
+            "Consolas",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    }
+    set.into_iter().collect()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn collect_system_fonts() -> Vec<String> {
     vec![
         "Maple Mono NF CN",
@@ -916,6 +1049,9 @@ fn collect_markdown_files(
                     | "Movies"
                     | "Music"
                     | "Applications"
+                    | "AppData"
+                    | "$RECYCLE.BIN"
+                    | "System Volume Information"
             )
         {
             continue;
@@ -1353,6 +1489,20 @@ mod tests {
     fn system_fonts_discovery_works() {
         let fonts = collect_system_fonts();
         assert!(!fonts.is_empty());
+    }
+
+    #[test]
+    fn windows_registry_fonts_parser_extracts_clean_families() {
+        let sample = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts\r\n\
+            Maple Mono NF CN Regular (TrueType)    REG_SZ    MapleMono-NF-CN-Regular.ttf\r\n\
+            Maple Mono NF CN Bold Italic (TrueType)    REG_SZ    MapleMono-NF-CN-BoldItalic.ttf\r\n\
+            Microsoft YaHei & Microsoft YaHei UI (TrueType)    REG_SZ    msyh.ttc\r\n\
+            Cascadia Code Regular (TrueType)    REG_SZ    CascadiaCode.ttf\r\n";
+        let parsed = parse_windows_reg_fonts(sample);
+        assert!(parsed.contains(&"Maple Mono NF CN".to_string()));
+        assert!(parsed.contains(&"Microsoft YaHei".to_string()));
+        assert!(parsed.contains(&"Microsoft YaHei UI".to_string()));
+        assert!(parsed.contains(&"Cascadia Code".to_string()));
     }
 
     #[test]

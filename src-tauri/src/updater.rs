@@ -67,6 +67,29 @@ pub fn platform_asset_suffix() -> &'static str {
     }
 }
 
+fn silent_command(program: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub fn parse_certutil_sha256(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.len() == 64 && compact.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(compact.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
 pub fn is_trusted_release_url(url: &str) -> bool {
     url.starts_with("https://github.com/MOHY-Li/submarine/")
         || url.starts_with("https://objects.githubusercontent.com/")
@@ -135,9 +158,9 @@ pub fn parse_release_json(
         }
     }
 
-    let can_self_update = cfg!(target_os = "macos")
-        && asset_url.is_some()
-        && expected_suffix.ends_with(".tar.gz");
+    let can_self_update = asset_url.is_some()
+        && ((cfg!(target_os = "macos") && expected_suffix.ends_with(".tar.gz"))
+            || (cfg!(target_os = "windows") && expected_suffix.ends_with(".exe")));
 
     Ok(UpdateInfo {
         current_version: current_version.to_string(),
@@ -171,7 +194,12 @@ pub fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<Strin
 
 pub fn check_latest_release(current_version: &str) -> Result<UpdateInfo, String> {
     let ua = format!("Submarine/{current_version}");
-    let output = Command::new("curl")
+    #[cfg(target_os = "windows")]
+    let curl_bin = "curl.exe";
+    #[cfg(not(target_os = "windows"))]
+    let curl_bin = "curl";
+
+    let output = silent_command(curl_bin)
         .args([
             "-sSL",
             "--max-time",
@@ -202,7 +230,7 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     let status = Command::new("xdg-open").arg(url).status();
     #[cfg(target_os = "windows")]
-    let status = Command::new("cmd").args(["/C", "start", "", url]).status();
+    let status = silent_command("cmd").args(["/C", "start", "", url]).status();
 
     status
         .map_err(|e| format!("打开浏览器失败: {e}"))
@@ -398,7 +426,101 @@ pub fn install_update_blocking(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+pub fn install_update_blocking(
+    asset_url: &str,
+    asset_name: &str,
+    checksum_url: Option<&str>,
+) -> Result<PathBuf, String> {
+    if !is_trusted_release_url(asset_url) {
+        return Err("拒绝从非官方仓库地址下载更新包".to_string());
+    }
+    if asset_name.is_empty()
+        || asset_name.contains('/')
+        || asset_name.contains('\\')
+        || asset_name.contains("..")
+        || !asset_name.ends_with(".exe")
+    {
+        return Err("非法 Windows 更新包文件名".to_string());
+    }
+    if let Some(sum_url) = checksum_url {
+        if !is_trusted_release_url(sum_url) {
+            return Err("拒绝从非官方仓库地址下载校验文件".to_string());
+        }
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let stage = std::env::temp_dir().join(format!("submarine-update-{stamp}"));
+    std::fs::create_dir_all(&stage).map_err(|e| format!("创建临时目录失败: {e}"))?;
+
+    let cleanup = |dir: &Path| {
+        let _ = std::fs::remove_dir_all(dir);
+    };
+
+    let installer_path = stage.join(asset_name);
+    let dl_status = silent_command("curl.exe")
+        .args(["-fsSL", "--max-time", "180", "-o"])
+        .arg(&installer_path)
+        .arg(asset_url)
+        .status()
+        .map_err(|e| {
+            cleanup(&stage);
+            format!("下载更新安装包失败: {e}")
+        })?;
+    if !dl_status.success() {
+        cleanup(&stage);
+        return Err("下载更新安装包失败，请检查网络连接".to_string());
+    }
+
+    if let Some(sum_url) = checksum_url {
+        let sum_out = silent_command("curl.exe")
+            .args(["-fsSL", "--max-time", "20", sum_url])
+            .output()
+            .map_err(|e| {
+                cleanup(&stage);
+                format!("下载 SHA256 校验文件失败: {e}")
+            })?;
+        if !sum_out.status.success() {
+            cleanup(&stage);
+            return Err("下载 SHA256SUMS.txt 失败，已中止安装".to_string());
+        }
+        let sums_text = String::from_utf8_lossy(&sum_out.stdout);
+        let expected = parse_sha256_for_asset(&sums_text, asset_name).ok_or_else(|| {
+            cleanup(&stage);
+            format!("SHA256SUMS.txt 中未找到 {asset_name} 的校验值，已中止安装")
+        })?;
+
+        let hash_out = silent_command("certutil")
+            .args(["-hashfile"])
+            .arg(&installer_path)
+            .arg("SHA256")
+            .output()
+            .map_err(|e| {
+                cleanup(&stage);
+                format!("计算安装包校验和失败: {e}")
+            })?;
+        if !hash_out.status.success() {
+            cleanup(&stage);
+            return Err("计算安装包 SHA-256 失败".to_string());
+        }
+        let hash_text = String::from_utf8_lossy(&hash_out.stdout);
+        let actual = parse_certutil_sha256(&hash_text).ok_or_else(|| {
+            cleanup(&stage);
+            "无法解析安装包 SHA-256 校验输出".to_string()
+        })?;
+        if actual != expected {
+            cleanup(&stage);
+            return Err("更新安装包 SHA-256 校验不匹配，已中止安装".to_string());
+        }
+    }
+
+    Ok(installer_path)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn install_update_blocking(
     _asset_url: &str,
     _asset_name: &str,
@@ -415,6 +537,43 @@ pub fn schedule_macos_relaunch(app_bundle: &Path) {
         "i=0; while kill -0 {pid} 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; sleep 0.2; open -a '{quoted}'"
     );
     let _ = Command::new("sh").args(["-c", &script]).spawn();
+}
+
+#[cfg(target_os = "windows")]
+pub fn schedule_windows_relaunch(installer_path: &Path) {
+    let pid = std::process::id();
+    let stage = installer_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let current_exe = std::env::current_exe().unwrap_or_default();
+    let installer = installer_path.to_string_lossy().replace('"', "");
+    let exe_str = current_exe.to_string_lossy().replace('"', "");
+    let stage_str = stage.to_string_lossy().replace('"', "");
+    let bat_path = stage.join("run-update.cmd");
+
+    let script = format!(
+        "@echo off\r\n\
+         setlocal\r\n\
+         for /L %%i in (1,1,30) do (\r\n\
+           tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL || goto :run_install\r\n\
+           ping -n 2 127.0.0.1 >NUL\r\n\
+         )\r\n\
+         :run_install\r\n\
+         \"{installer}\" /S\r\n\
+         if exist \"{exe_str}\" start \"\" \"{exe_str}\"\r\n\
+         cd /d \"%TEMP%\"\r\n\
+         rmdir /s /q \"{stage_str}\" 2>NUL\r\n"
+    );
+
+    if std::fs::write(&bat_path, script).is_ok() {
+        let _ = silent_command("cmd")
+            .args(["/C"])
+            .arg(&bat_path)
+            .spawn();
+    } else {
+        let _ = Command::new(installer_path).arg("/S").spawn();
+    }
 }
 
 #[cfg(test)]
@@ -476,5 +635,17 @@ mod tests {
             "https://github.com/MOHY-Li/submarine/releases/download/v0.2.0/a.tar.gz"
         ));
         assert!(!is_trusted_release_url("https://evil.example.com/a.tar.gz"));
+    }
+
+    #[test]
+    fn parse_certutil_sha256_handles_english_and_chinese_output() {
+        let hash = "aec99bfe66108e656774c787a46ece8e867f9d80102066cda2c18e2c746b91de";
+        let en = format!(
+            "SHA256 hash of C:\\Temp\\Submarine-v0.2.2-windows-x64.exe:\r\n{hash}\r\nCertUtil: -hashfile command completed successfully.\r\n"
+        );
+        assert_eq!(parse_certutil_sha256(&en).as_deref(), Some(hash));
+
+        let zh = "C:\\Temp\\Submarine.exe 的 SHA256 哈希:\r\nAE C9 9B FE 66 10 8E 65 67 74 C7 87 A4 6E CE 8E 86 7F 9D 80 10 20 66 CD A2 C1 8E 2C 74 6B 91 DE\r\nCertUtil: -hashfile 命令成功完成。\r\n";
+        assert_eq!(parse_certutil_sha256(zh).as_deref(), Some(hash));
     }
 }

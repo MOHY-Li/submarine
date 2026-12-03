@@ -13,12 +13,21 @@ license: MIT
 
 ## 安装与更新
 
-### macOS 一键安装（推荐）
+### macOS 一键安装（Apple Silicon / Intel）
 
 从 [GitHub Releases](https://github.com/MOHY-Li/submarine/releases) 下载最新正式版并自动完成 SHA-256 校验，安装 `/Applications/Submarine.app` 与终端命令 `sub`：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/MOHY-Li/submarine/main/scripts/install.sh | bash
+```
+
+### Windows 安装（Windows 10 / 11 · x64）
+
+- **直接下载安装包（推荐）**：前往 [GitHub Releases](https://github.com/MOHY-Li/submarine/releases/latest) 下载 `Submarine-v*-windows-x64.exe`（约 **4.1 MiB**，简体中文 NSIS 安装程序，免管理员权限，自动关联 `.md` / `.markdown` / `.mdx` 文件）。
+- **PowerShell 一键安装（含终端 `sub` 命令）**：
+
+```powershell
+irm https://raw.githubusercontent.com/MOHY-Li/submarine/main/scripts/install.ps1 | iex
 ```
 
 ### 检查与一键更新

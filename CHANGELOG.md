@@ -2,6 +2,13 @@
 
 本项目遵循 [语义化版本 (SemVer)](https://semver.org/lang/zh-CN/)。
 
+## [0.2.2] - 2026-12-03
+
+### Windows 完整适配
+- **Windows 应用内一键自更新**：支持后台静默检测、自动下载 `Submarine-v*-windows-x64.exe`、`certutil` SHA-256 严格校验、免 UAC 静默覆盖安装并自动重启续潜；全部后台调用配置 `CREATE_NO_WINDOW`，无黑框闪烁。
+- **Windows 原生体验与中文安装包**：NSIS 安装程序默认支持简体中文/英文（`currentUser` 免管理员权限、自动关联 `.md`/`.markdown`/`.mdx`）；原生枚举 Windows 注册表（HKLM/HKCU）已安装系统字体；前端快捷键提示自动切换为 `Ctrl` / `Alt` / `Shift`；系统根目录保护新增 `USERPROFILE`、`AppData`、`Windows`、`Program Files`。
+- **Windows 一键 PowerShell 安装与终端 `sub` 命令**：新增 `scripts/install.ps1` 与 `scripts/sub.ps1`，支持 `irm ... | iex` 一键安装及终端 `sub README.md` / `sub --version` / `sub update`。
+
 ## [0.2.1] - 2026-12-03
 
 ### 体验优化

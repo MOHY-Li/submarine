@@ -231,8 +231,41 @@ function pulseModeDock(): void {
   }, 800);
 }
 
+function isMacPlatform(): boolean {
+  const ds = document.documentElement.dataset.platform;
+  if (ds) return ds === 'macos';
+  return /Mac/i.test(navigator.platform || navigator.userAgent);
+}
+
+function fmtShortcut(text: string): string {
+  if (isMacPlatform()) return text;
+  return text
+    .replace(/⌘\/Ctrl\s*\+\s*/g, 'Ctrl+')
+    .replace(/⌘⇧/g, 'Ctrl+Shift+')
+    .replace(/⌘⌥/g, 'Ctrl+Alt+')
+    .replace(/⌘/g, 'Ctrl+')
+    .replace(/⌥/g, 'Alt+')
+    .replace(/⇧/g, 'Shift+');
+}
+
+function localizeShortcutsForPlatform(): void {
+  if (isMacPlatform()) return;
+  document.querySelectorAll<HTMLElement>('[title]').forEach((el) => {
+    const t = el.getAttribute('title');
+    if (t && /[⌘⌥⇧]/.test(t)) {
+      el.setAttribute('title', fmtShortcut(t));
+    }
+  });
+  elSettingsDialog.querySelectorAll<HTMLElement>('.sc-row kbd').forEach((kbd) => {
+    const t = kbd.textContent;
+    if (t && /[⌘⌥⇧]/.test(t)) {
+      kbd.textContent = fmtShortcut(t);
+    }
+  });
+}
+
 function showToast(message: string, duration = 2000): void {
-  elToast.textContent = message;
+  elToast.textContent = fmtShortcut(message);
   elToast.hidden = false;
   if (toastTimer) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
@@ -877,6 +910,7 @@ async function loadDocument(
 
   if (doc.config.platform) {
     document.documentElement.dataset.platform = doc.config.platform;
+    localizeShortcutsForPlatform();
   }
   if (doc.config.version) {
     elSettingsVersion.textContent = `潜水艇 · Submarine v${doc.config.version}`;
@@ -1958,7 +1992,10 @@ async function openCommandPalette(): Promise<void> {
     },
   ];
 
-  palette.open(actions, state.toc, collectAllKnownDocs(), {
+  const localizedActions = actions.map((a) =>
+    a.sub ? { ...a, sub: fmtShortcut(a.sub) } : a,
+  );
+  palette.open(localizedActions, state.toc, collectAllKnownDocs(), {
     jumpHeading: jumpToHeading,
     openDoc: (p) => void loadDocument(p, true),
     jumpLine: (line) => void strikeLine(line, 'split'),
@@ -2672,6 +2709,7 @@ function bindEvents(): void {
 async function bootstrap(): Promise<void> {
   applyVisualPrefs(state);
   applyPanelState();
+  localizeShortcutsForPlatform();
   bindEvents();
 
   // Follow system light/dark mode live when theme is set to 'auto'
