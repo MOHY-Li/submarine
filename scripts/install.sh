@@ -26,7 +26,7 @@ esac
 
 SUFFIX="macos-${ARCH}.tar.gz"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/submarine-install.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
+trap 'rm -rf "${TMP:-}"' EXIT
 
 echo "正在获取 Submarine (潜水艇) 最新版本…"
 JSON_FILE="$TMP/release.json"

@@ -117,12 +117,13 @@ EOF
     shift
   done
 
-  local cur arch suffix tmp json_file parsed
+  local cur arch suffix json_file parsed
   cur="$(current_version)"
   arch="$(detect_arch)"
   suffix="macos-${arch}.tar.gz"
-  tmp="$(mktemp -d "${TMPDIR:-/tmp}/submarine-update.XXXXXX")"
-  trap 'rm -rf "$tmp"' EXIT
+  _sub_update_tmp="$(mktemp -d "${TMPDIR:-/tmp}/submarine-update.XXXXXX")"
+  trap 'rm -rf "${_sub_update_tmp:-}"' EXIT
+  local tmp="$_sub_update_tmp"
 
   json_file="$tmp/release.json"
   echo "正在检查 ${REPO} 最新版本（当前 v${cur} · macos-${arch}）…"
