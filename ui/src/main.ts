@@ -73,6 +73,14 @@ const elUpdateBannerTitle = $<HTMLElement>('update-banner-title');
 const elUpdateBannerDesc = $<HTMLElement>('update-banner-desc');
 const elBtnInstallUpdate = $<HTMLButtonElement>('btn-install-update');
 const elBtnOpenRelease = $<HTMLButtonElement>('btn-open-release');
+const elBtnUpdatePill = $<HTMLButtonElement>('btn-update-pill');
+const elUpdatePillLabel = $<HTMLElement>('update-pill-label');
+const elUpdatePopover = $<HTMLElement>('update-popover');
+const elUpdatePopoverTitle = $<HTMLElement>('update-popover-title');
+const elUpdatePopoverDesc = $<HTMLElement>('update-popover-desc');
+const elBtnUpdatePopoverClose = $<HTMLButtonElement>('btn-update-popover-close');
+const elBtnPopoverInstall = $<HTMLButtonElement>('btn-popover-install');
+const elBtnPopoverRelease = $<HTMLButtonElement>('btn-popover-release');
 const elSetBodyFontSelect = $<HTMLSelectElement>('set-body-font-select');
 const elSetMonoFontSelect = $<HTMLSelectElement>('set-mono-font-select');
 const elSetLigatures = $<HTMLInputElement>('set-ligatures');
@@ -1295,22 +1303,70 @@ function syncSettingsControls(): void {
   elSetSpotlight.checked = state.spotlight;
 }
 
-function renderUpdateBanner(): void {
+function openReleasePage(): void {
+  const url = latestUpdateInfo?.releaseUrl || 'https://github.com/MOHY-Li/submarine/releases';
+  void bridge.openExternalUrl(url).catch(() => {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  });
+}
+
+function getDismissedUpdateVersion(): string {
+  try {
+    return localStorage.getItem('submarine.dismissedUpdateVersion') || '';
+  } catch {
+    return '';
+  }
+}
+
+function setDismissedUpdateVersion(ver: string): void {
+  try {
+    if (ver) {
+      localStorage.setItem('submarine.dismissedUpdateVersion', ver);
+    } else {
+      localStorage.removeItem('submarine.dismissedUpdateVersion');
+    }
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+function renderUpdateBanner(forceShowPopover = false): void {
   const info = latestUpdateInfo;
   if (!info || !info.hasUpdate) {
     elUpdateBanner.hidden = true;
+    elUpdatePopover.hidden = true;
+    elBtnUpdatePill.hidden = true;
     elBtnSettings.classList.remove('has-update');
     return;
   }
-  elBtnSettings.classList.add('has-update');
-  elUpdateBannerTitle.textContent = `发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}）`;
+  const titleText = `发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}）`;
   const firstNote = info.notes
     .split('\n')
     .map((l) => l.replace(/^[#*\-\s]+/, '').trim())
     .find((l) => l.length > 0);
-  elUpdateBannerDesc.textContent = firstNote || '点击右侧按钮即可自动校验并替换更新，重启后自动续潜。';
-  elBtnInstallUpdate.hidden = !(info.canSelfUpdate && info.assetUrl && info.assetName);
+  const descText = firstNote || '点击「立即更新」即可自动校验并替换更新，重启后自动续潜。';
+  const canInstall = Boolean(info.canSelfUpdate && info.assetUrl && info.assetName);
+
+  // 设置内横幅（备用入口同步）
+  elBtnSettings.classList.add('has-update');
+  elUpdateBannerTitle.textContent = titleText;
+  elUpdateBannerDesc.textContent = descText;
+  elBtnInstallUpdate.hidden = !canInstall;
   elUpdateBanner.hidden = false;
+
+  // 顶栏胶囊与主窗口右上角直达浮卡（无需进入设置）
+  elUpdatePillLabel.textContent = `↑ v${info.latestVersion}`;
+  elBtnUpdatePill.title = `发现新版本 v${info.latestVersion}，点击查看或一键更新`;
+  elBtnUpdatePill.hidden = false;
+
+  elUpdatePopoverTitle.textContent = `新版本 v${info.latestVersion}`;
+  elUpdatePopoverDesc.textContent = descText;
+  elBtnPopoverInstall.hidden = !canInstall;
+
+  const dismissed = getDismissedUpdateVersion() === info.latestVersion;
+  if (forceShowPopover || (!dismissed && !elSettingsDialog.open)) {
+    elUpdatePopover.hidden = false;
+  }
 }
 
 async function runUpdateCheck(interactive: boolean): Promise<void> {
@@ -1319,6 +1375,9 @@ async function runUpdateCheck(interactive: boolean): Promise<void> {
   if (interactive) {
     elBtnCheckUpdate.disabled = true;
     elBtnCheckUpdate.textContent = '检查中…';
+    if (!elSettingsDialog.open) {
+      showToast('正在检查更新…', 1600);
+    }
   }
   try {
     const info = await bridge.checkUpdate();
@@ -1328,16 +1387,16 @@ async function runUpdateCheck(interactive: boolean): Promise<void> {
       // Ignore storage failures.
     }
     latestUpdateInfo = info;
-    renderUpdateBanner();
     if (info.hasUpdate) {
       if (interactive) {
-        if (!elSettingsDialog.open) openSettings('appearance');
-        showToast(`发现新版本 v${info.latestVersion}`, 2400);
-      } else {
-        showToast(`发现新版本 v${info.latestVersion}，打开设置 (⌘,) 可一键更新`, 3800);
+        setDismissedUpdateVersion('');
       }
-    } else if (interactive) {
-      showToast(`当前已是最新版本 v${info.currentVersion}`, 2000);
+      renderUpdateBanner(interactive && !elSettingsDialog.open);
+    } else {
+      renderUpdateBanner(false);
+      if (interactive) {
+        showToast(`当前已是最新版本 v${info.currentVersion}`, 2200);
+      }
     }
   } catch (err) {
     if (interactive) {
@@ -1355,21 +1414,25 @@ async function runInstallUpdate(): Promise<void> {
   const info = latestUpdateInfo;
   if (!info || !info.assetUrl || !info.assetName || installingUpdate) return;
   installingUpdate = true;
-  elBtnInstallUpdate.disabled = true;
-  elBtnInstallUpdate.textContent = '下载并校验中…';
+  const setInstallBtns = (disabled: boolean, label: string): void => {
+    elBtnInstallUpdate.disabled = disabled;
+    elBtnInstallUpdate.textContent = label;
+    elBtnPopoverInstall.disabled = disabled;
+    elBtnPopoverInstall.textContent = label;
+  };
+  setInstallBtns(true, '下载并校验中…');
   try {
     persistCurrentDepth();
     if (state.dirty && !state.readonly) {
       await flushAutoSave(true);
     }
     await bridge.installUpdate(info.assetUrl, info.assetName, info.checksumUrl);
-    elBtnInstallUpdate.textContent = '正在重启…';
+    setInstallBtns(true, '正在重启…');
     showToast(`已安装 v${info.latestVersion}，正在重启潜水艇…`, 3000);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     showToast(`更新失败: ${msg}`, 4000);
-    elBtnInstallUpdate.disabled = false;
-    elBtnInstallUpdate.textContent = '立即更新';
+    setInstallBtns(false, '立即更新');
     installingUpdate = false;
   }
 }
@@ -1377,6 +1440,7 @@ async function runInstallUpdate(): Promise<void> {
 function openSettings(tab: SettingsTab = 'appearance'): void {
   if (palette.isOpen()) palette.close();
   if (elSonarDialog.open) elSonarDialog.close();
+  elUpdatePopover.hidden = true;
   syncSettingsControls();
   renderUpdateBanner();
   void ensureSystemFontsLoaded().then(() => syncSettingsControls());
@@ -1504,10 +1568,26 @@ function bindSettingsControls(): void {
   });
 
   elBtnOpenRelease.addEventListener('click', () => {
-    const url = latestUpdateInfo?.releaseUrl || 'https://github.com/MOHY-Li/submarine/releases';
-    void bridge.openExternalUrl(url).catch(() => {
-      window.open(url, '_blank', 'noopener,noreferrer');
-    });
+    openReleasePage();
+  });
+
+  elBtnUpdatePill.addEventListener('click', () => {
+    elUpdatePopover.hidden = !elUpdatePopover.hidden;
+  });
+
+  elBtnUpdatePopoverClose.addEventListener('click', () => {
+    elUpdatePopover.hidden = true;
+    if (latestUpdateInfo?.latestVersion) {
+      setDismissedUpdateVersion(latestUpdateInfo.latestVersion);
+    }
+  });
+
+  elBtnPopoverInstall.addEventListener('click', () => {
+    void runInstallUpdate();
+  });
+
+  elBtnPopoverRelease.addEventListener('click', () => {
+    openReleasePage();
   });
 
   elBtnResetPrefs.addEventListener('click', () => {
@@ -2669,21 +2749,22 @@ async function bootstrap(): Promise<void> {
   });
 
   bridge.onMenuCheckUpdate(() => {
-    openSettings('appearance');
     void runUpdateCheck(true);
   });
 
-  // 静默后台检查更新（启动 4s 后执行，最多每 12 小时一次，离线静默无打扰）
-  window.setTimeout(() => {
+  // 自动静默检测更新（启动 2.5s 后执行，10 分钟防刷冷却，长驻每 4 小时复检一次）
+  const maybeSilentUpdateCheck = (cooldownMs: number): void => {
     try {
       const last = Number(localStorage.getItem('submarine.lastUpdateCheck') || '0');
-      if (Date.now() - last >= 12 * 60 * 60 * 1000) {
+      if (Date.now() - last >= cooldownMs) {
         void runUpdateCheck(false);
       }
     } catch {
       // Ignore.
     }
-  }, 4000);
+  };
+  window.setTimeout(() => maybeSilentUpdateCheck(10 * 60 * 1000), 2500);
+  window.setInterval(() => maybeSilentUpdateCheck(4 * 60 * 60 * 1000), 4 * 60 * 60 * 1000);
 
   bridge.onDragDrop({
     onEnter: () => {
