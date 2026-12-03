@@ -1,0 +1,29 @@
+[package]
+name = "submarine"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/MOHY-Li/submarine"
+description = "潜水艇 (Submarine) — 极简、高效的跨平台 Markdown 阅读与编辑器"
+
+[lib]
+name = "submarine_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+comrak = { version = "0.39", default-features = false }
+notify = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"

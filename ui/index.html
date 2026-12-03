@@ -1,0 +1,471 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="abyss" data-font="sans" data-width="classic">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>潜水艇 · Submarine</title>
+    <script>
+      (() => {
+        try {
+          const raw = localStorage.getItem('submarine.prefs.v1');
+          const p = raw ? JSON.parse(raw) : {};
+          const map = { paper: 'logbook', light: 'surface', night: 'trench' };
+          const valid = ['abyss', 'surface', 'logbook', 'trench'];
+          const stored = map[p.theme] || p.theme || 'auto';
+          const dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          const theme = stored === 'auto' ? (dark ? 'abyss' : 'surface') : (valid.includes(stored) ? stored : (dark ? 'abyss' : 'surface'));
+          const r = document.documentElement;
+          r.dataset.theme = theme;
+          if (p.font) r.dataset.font = p.font;
+          if (p.fontLigatures === false) r.dataset.ligatures = 'off';
+          else r.dataset.ligatures = 'on';
+          if (p.width === 'wide' || p.width === 'full') r.dataset.width = p.width;
+          if (typeof p.fontSize === 'number') r.style.setProperty('--font-size', p.fontSize + 'px');
+          if (typeof p.lineHeight === 'number') r.style.setProperty('--line-height', String(p.lineHeight));
+          if (typeof p.editorFontSize === 'number') r.style.setProperty('--editor-font-size', p.editorFontSize + 'px');
+          if (typeof p.sidebarWidth === 'number') r.style.setProperty('--sidebar-width', Math.round(p.sidebarWidth) + 'px');
+          if (/Mac/i.test(navigator.platform || navigator.userAgent)) r.dataset.platform = 'macos';
+        } catch {}
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="progress-bar" aria-hidden="true"></div>
+
+    <header id="topbar" data-tauri-drag-region aria-label="Workspace controls">
+      <div class="topbar-left" data-tauri-drag-region>
+        <button id="btn-sidebar" class="icon-btn" type="button" title="展开 / 收起侧栏 (⌘\)" aria-label="展开或收起侧栏">
+          <svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="2.5" width="14" height="13" rx="2.6"/>
+            <path d="M6.6 2.5v13"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="topbar-center" data-tauri-drag-region>
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 14.5C4 12 6.4 10.5 10 10.5H16C18.8 10.5 21 12.2 21 14.5C21 16.8 18.8 18.5 16 18.5H10C6.4 18.5 4 17 4 14.5Z"/>
+            <path d="M12.5 10.5V7H15.5"/>
+            <circle cx="10.5" cy="14.5" r="1.1" fill="currentColor" stroke="none"/>
+            <circle cx="14.5" cy="14.5" r="1.1" fill="currentColor" stroke="none"/>
+          </svg>
+        </span>
+        <span id="doc-title" class="doc-title" data-tauri-drag-region>潜水艇</span>
+        <span id="sync-dot" class="sync-dot" title="已自动落盘" hidden></span>
+        <span id="readonly-pill" class="meta-pill" hidden>只读</span>
+      </div>
+
+      <div class="topbar-right" data-tauri-drag-region>
+        <button id="btn-settings" class="icon-btn" type="button" title="设置 (⌘,)" aria-label="设置">
+          <svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="9" cy="9" r="2.4"/>
+            <path d="M14.3 11.1a1.2 1.2 0 0 0 .24 1.32l.04.04a1.45 1.45 0 1 1-2.05 2.05l-.04-.04a1.2 1.2 0 0 0-1.32-.24 1.2 1.2 0 0 0-.73 1.1v.12a1.45 1.45 0 1 1-2.9 0v-.06a1.2 1.2 0 0 0-.78-1.1 1.2 1.2 0 0 0-1.32.24l-.04.04a1.45 1.45 0 1 1-2.05-2.05l.04-.04a1.2 1.2 0 0 0 .24-1.32 1.2 1.2 0 0 0-1.1-.73h-.12a1.45 1.45 0 1 1 0-2.9h.06a1.2 1.2 0 0 0 1.1-.78 1.2 1.2 0 0 0-.24-1.32l-.04-.04a1.45 1.45 0 1 1 2.05-2.05l.04.04a1.2 1.2 0 0 0 1.32.24h.06a1.2 1.2 0 0 0 .73-1.1v-.12a1.45 1.45 0 1 1 2.9 0v.06a1.2 1.2 0 0 0 .73 1.1 1.2 1.2 0 0 0 1.32-.24l.04-.04a1.45 1.45 0 1 1 2.05 2.05l-.04.04a1.2 1.2 0 0 0-.24 1.32v.06a1.2 1.2 0 0 0 1.1.73h.12a1.45 1.45 0 1 1 0 2.9h-.06a1.2 1.2 0 0 0-1.1.73Z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main id="workspace" data-mode="preview">
+      <aside id="sidebar" class="sidebar" aria-label="侧边导航">
+        <!-- 上半区：不折叠的当前文档导航舱（大纲 ⇄ 索引 滑动切换） -->
+        <section id="pane-doc" class="sidebar-section" aria-label="当前文档导航">
+          <div class="doc-nav-header">
+            <div id="doc-nav-slider" class="doc-nav-slider" data-col="0" role="tablist" aria-label="切换大纲与索引（支持点击或左右滑动）">
+              <div class="doc-nav-thumb" aria-hidden="true"></div>
+              <button class="doc-nav-btn is-active" data-doc-tab="toc" data-col="0" role="tab" type="button" title="大纲 · 本文章节结构 (⌘⇧O)">
+                <span>大纲</span>
+                <span id="outline-count" class="doc-nav-count">0</span>
+              </button>
+              <button class="doc-nav-btn" data-doc-tab="index" data-col="1" role="tab" type="button" title="索引 · 图表 / 表格 / 代码 / 待办 (⌘⇧I)">
+                <span>索引</span>
+                <span id="index-count" class="doc-nav-count">0</span>
+              </button>
+            </div>
+          </div>
+          <div class="doc-nav-viewport">
+            <div id="doc-nav-track" class="doc-nav-track">
+              <nav id="toc-list" class="sidebar-list doc-nav-slide" aria-label="本文大纲"></nav>
+              <nav id="index-list" class="sidebar-list doc-nav-slide" aria-label="本文索引"></nav>
+            </div>
+          </div>
+        </section>
+
+        <!-- 下半区：固定贴底的文件库（工作区级） -->
+        <section id="pane-files" class="sidebar-section" aria-label="文件库">
+          <div id="hdr-files" class="sidebar-section-header" role="button" tabindex="0" aria-expanded="true" title="展开 / 折叠文件栏 (⌘⇧E)">
+            <span class="section-head-left">
+              <svg class="section-chevron" viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 4.5 6 7.5l3-3"/>
+              </svg>
+              <span class="panel-title">文件</span>
+            </span>
+            <button id="btn-add" class="icon-btn sidebar-add-btn" type="button" title="添加文件或文件夹" aria-label="添加文件或文件夹" aria-haspopup="menu" aria-expanded="false">
+              <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+                <path d="M9 3.8v10.4M3.8 9h10.4"/>
+              </svg>
+            </button>
+          </div>
+          <nav id="file-list" class="sidebar-list"></nav>
+        </section>
+      </aside>
+
+      <div id="sidebar-resizer" class="pane-resizer" role="separator" aria-orientation="vertical" title="左右拖动调整侧栏宽度，双击复位"></div>
+
+      <section id="editor-pane" aria-label="Markdown 编辑器">
+        <div id="editor-host"></div>
+        <div id="editor-status" class="editor-status" aria-live="polite">
+          <span id="vim-badge" class="vim-badge" hidden>NORMAL</span>
+          <span id="editor-cursor">Ln 1, Col 1</span>
+          <span class="status-sep">·</span>
+          <span id="editor-words">0 字</span>
+          <span class="status-sep">·</span>
+          <span id="editor-save-state">已自动落盘</span>
+        </div>
+      </section>
+
+      <div id="split-resizer" role="separator" aria-orientation="vertical" title="拖动调整分屏比例，双击复位"></div>
+
+      <section id="preview-pane" aria-label="Markdown 预览">
+        <div class="preview-scroll" id="preview-scroll">
+          <div class="page-sheet">
+            <button id="strike-btn" class="strike-btn" type="button" title="上浮并精准锁定此行编辑" hidden aria-label="上浮精准编辑此行">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+                <circle cx="8" cy="8" r="4.5"/>
+                <path d="M8 1.5v2.2M8 12.3v2.2M1.5 8h2.2M12.3 8h2.2"/>
+              </svg>
+            </button>
+            <div id="doc-meta" class="doc-meta" hidden></div>
+            <article id="article" class="article"></article>
+            <footer id="doc-footer" class="doc-footer"></footer>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <div id="add-menu" class="add-menu" role="menu" hidden>
+      <button id="btn-add-file" class="add-menu-item" role="menuitem" type="button" title="添加文件 (⌘O)">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 2.5h5.2L12.5 5.8V13.5H4z"/>
+          <path d="M9 2.5v3.5h3.5"/>
+        </svg>
+        <span>文件</span>
+      </button>
+      <button id="btn-add-folder" class="add-menu-item" role="menuitem" type="button" title="添加文件夹 (⌘⌥O)">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M2.2 4.2a1.2 1.2 0 0 1 1.2-1.2h3.1l1.3 1.4h4.8a1.2 1.2 0 0 1 1.2 1.2v6.6a1.2 1.2 0 0 1-1.2 1.2H3.4a1.2 1.2 0 0 1-1.2-1.2z"/>
+        </svg>
+        <span>文件夹</span>
+      </button>
+    </div>
+
+    <div id="drop-overlay" class="drop-overlay" aria-hidden="true" hidden>
+      <div class="drop-card">
+        <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 14.5C4 12 6.4 10.5 10 10.5H16C18.8 10.5 21 12.2 21 14.5C21 16.8 18.8 18.5 16 18.5H10C6.4 18.5 4 17 4 14.5Z"/>
+          <path d="M12.5 10.5V7H15.5"/>
+        </svg>
+        <p>松手即可潜入阅读</p>
+        <span>支持拖入任意 .md / .markdown 文件或文件夹</span>
+      </div>
+    </div>
+
+    <div id="find-bar" class="find-bar" hidden>
+      <input id="find-input" type="text" placeholder="页内搜索…" autocomplete="off" spellcheck="false" />
+      <span id="find-count" class="find-count">0/0</span>
+      <button id="find-prev" class="icon-btn" type="button" title="上一个 (Shift+Enter)">↑</button>
+      <button id="find-next" class="icon-btn" type="button" title="下一个 (Enter)">↓</button>
+      <button id="find-close" class="icon-btn" type="button" title="关闭 (Esc)">✕</button>
+    </div>
+
+    <dialog id="palette-dialog" class="palette-dialog">
+      <div class="palette-box">
+        <div class="palette-input-wrap">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="7" cy="7" r="4.8"/><path d="M10.7 10.7 14 14"/></svg>
+          <input id="palette-input" type="text" placeholder="搜索命令、标题、文档，或输入 :行号 精准上浮…" autocomplete="off" spellcheck="false" />
+          <kbd class="kbd-hint">ESC</kbd>
+        </div>
+        <div id="palette-list" class="palette-list" role="listbox"></div>
+      </div>
+    </dialog>
+
+    <!-- 声呐跨文件全文搜索 (⌘⇧F) -->
+    <dialog id="sonar-dialog" class="palette-dialog sonar-dialog">
+      <div class="palette-box">
+        <div class="palette-input-wrap">
+          <svg class="sonar-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+            <circle cx="8" cy="8" r="6.2" opacity="0.45"/>
+            <circle cx="8" cy="8" r="3.4" opacity="0.72"/>
+            <circle cx="8" cy="8" r="1.1" fill="currentColor" stroke="none"/>
+            <path d="M8 8 12.6 3.6"/>
+          </svg>
+          <input id="sonar-input" type="text" placeholder="声呐扫频：跨文件全文搜索已添加文件夹与文档…" autocomplete="off" spellcheck="false" />
+          <span id="sonar-stats" class="sonar-stats"></span>
+          <kbd class="kbd-hint">ESC</kbd>
+        </div>
+        <div id="sonar-list" class="palette-list sonar-list" role="listbox"></div>
+      </div>
+    </dialog>
+
+    <dialog id="lightbox-dialog" class="lightbox-dialog">
+      <div class="lightbox-toolbar">
+        <span id="lightbox-caption" class="lightbox-caption"></span>
+        <div class="lightbox-actions">
+          <button id="lb-zoom-out" class="icon-btn" type="button" title="缩小">−</button>
+          <button id="lb-reset" class="pill-btn" type="button" title="重置缩放">100%</button>
+          <button id="lb-zoom-in" class="icon-btn" type="button" title="放大">+</button>
+          <button id="lb-close" class="icon-btn" type="button" title="关闭 (Esc)">✕</button>
+        </div>
+      </div>
+      <div id="lightbox-stage" class="lightbox-stage"></div>
+    </dialog>
+
+    <!-- 潜水艇控制台设置界面 (⌘,) -->
+    <dialog id="settings-dialog" class="settings-dialog">
+      <div class="settings-box">
+        <div class="settings-header">
+          <div class="settings-tabs" role="tablist" aria-label="设置分类">
+            <button class="settings-tab is-active" data-stab="appearance" role="tab" type="button">外观与排印</button>
+            <button class="settings-tab" data-stab="editor" role="tab" type="button">编辑与航行</button>
+            <button class="settings-tab" data-stab="shortcuts" role="tab" type="button">快捷键</button>
+          </div>
+          <button id="btn-settings-close" class="icon-btn" type="button" aria-label="关闭设置">✕</button>
+        </div>
+
+        <div class="settings-body">
+          <!-- Tab 1: 外观与排印 -->
+          <section class="settings-panel" data-panel="appearance">
+            <div class="set-group">
+              <div class="set-group-title">潜艇主题（自动跟随系统昼夜切换）</div>
+              <div class="theme-cards" id="set-theme-cards">
+                <button class="theme-card" data-theme-choice="auto" type="button">
+                  <span class="tc-preview tc-auto"><i></i><i></i><b></b></span>
+                  <span class="tc-name">Auto 自动</span>
+                </button>
+                <button class="theme-card" data-theme-choice="abyss" type="button">
+                  <span class="tc-preview tc-abyss"><i></i><i></i><b></b></span>
+                  <span class="tc-name">Abyss 深海</span>
+                </button>
+                <button class="theme-card" data-theme-choice="surface" type="button">
+                  <span class="tc-preview tc-surface"><i></i><i></i><b></b></span>
+                  <span class="tc-name">Surface 海面</span>
+                </button>
+                <button class="theme-card" data-theme-choice="logbook" type="button">
+                  <span class="tc-preview tc-logbook"><i></i><i></i><b></b></span>
+                  <span class="tc-name">Logbook 日志</span>
+                </button>
+                <button class="theme-card" data-theme-choice="trench" type="button">
+                  <span class="tc-preview tc-trench"><i></i><i></i><b></b></span>
+                  <span class="tc-name">Trench 海沟</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="set-row set-row-stack">
+              <div class="set-row-head">
+                <div class="set-label">
+                  <span>正文字体</span>
+                  <small>预设排印风格，或直接选择本机已安装字体（含 Maple Mono NF CN）</small>
+                </div>
+                <select id="set-body-font-select" class="font-select" aria-label="本机正文字体">
+                  <option value="">跟随下方预设</option>
+                </select>
+              </div>
+              <div class="seg-control seg-wrap" data-seg="font">
+                <button type="button" data-val="sans">现代无衬线</button>
+                <button type="button" data-val="serif">书卷衬线</button>
+                <button type="button" data-val="kai">楷体手札</button>
+                <button type="button" data-val="maple">Maple Mono</button>
+                <button type="button" data-val="mono">等宽极客</button>
+              </div>
+            </div>
+
+            <div class="set-row">
+              <div class="set-label">
+                <span>代码 / 编辑器字体</span>
+                <small>默认优先 Maple Mono NF CN，可切换本机任意字体</small>
+              </div>
+              <select id="set-mono-font-select" class="font-select" aria-label="代码与编辑器字体">
+                <option value="auto">默认（Maple Mono 优先）</option>
+              </select>
+            </div>
+
+            <div class="set-row">
+              <div class="set-label">
+                <span>字体连字特性</span>
+                <small>启用 Maple Mono / 编程连字（calt · ss01–ss03）</small>
+              </div>
+              <label class="toggle-switch">
+                <input id="set-ligatures" type="checkbox" checked />
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+
+            <div class="set-row">
+              <div class="set-label">
+                <span>正文字号</span>
+                <small id="set-fontsize-val">16.5px</small>
+              </div>
+              <div class="range-wrap">
+                <input id="set-fontsize" type="range" min="13" max="22" step="0.5" value="16.5" />
+              </div>
+            </div>
+
+            <div class="set-row">
+              <div class="set-label">
+                <span>行高节奏</span>
+                <small>长文呼吸感</small>
+              </div>
+              <div class="seg-control" data-seg="lineHeight">
+                <button type="button" data-val="1.62">紧凑</button>
+                <button type="button" data-val="1.78">舒适</button>
+                <button type="button" data-val="1.95">宽松</button>
+              </div>
+            </div>
+
+            <div class="set-row">
+              <div class="set-label">
+                <span>阅读栏宽</span>
+                <small>正文居中最大宽度</small>
+              </div>
+              <div class="seg-control" data-seg="width">
+                <button type="button" data-val="classic">经典 720</button>
+                <button type="button" data-val="wide">舒展 860</button>
+                <button type="button" data-val="full">全宽 1020</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Tab 2: 编辑与航行 -->
+          <section class="settings-panel" data-panel="editor" hidden>
+            <div class="set-row">
+              <div class="set-label">
+                <span>编辑器 Vim 模式</span>
+                <small>随时可按 Alt + V 快速开关，支持 :w / :q / :wq</small>
+              </div>
+              <label class="toggle-switch">
+                <input id="set-vim" type="checkbox" />
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+
+            <div class="set-row">
+              <div class="set-label">
+                <span>显示编辑器行号</span>
+                <small>关闭后获得更纯净的全屏写作区</small>
+              </div>
+              <label class="toggle-switch">
+                <input id="set-linenumbers" type="checkbox" checked />
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+
+            <div class="set-row">
+              <div class="set-label">
+                <span>编辑器字号</span>
+                <small id="set-edfontsize-val">14.5px</small>
+              </div>
+              <div class="range-wrap">
+                <input id="set-edfontsize" type="range" min="12.5" max="18" step="0.5" value="14.5" />
+              </div>
+            </div>
+
+            <div class="set-row">
+              <div class="set-label">
+                <span>自动落盘延迟</span>
+                <small>停笔后静默原子写回磁盘</small>
+              </div>
+              <div class="seg-control" data-seg="autoSaveDelay">
+                <button type="button" data-val="350">即时 0.35s</button>
+                <button type="button" data-val="650">标准 0.65s</button>
+                <button type="button" data-val="1200">从容 1.2s</button>
+              </div>
+            </div>
+
+            <div class="set-row">
+              <div class="set-label">
+                <span>深潜阅读时顶栏轻隐</span>
+                <small>侧栏收起且向下滚动时柔和融进纸面</small>
+              </div>
+              <label class="toggle-switch">
+                <input id="set-quiet-topbar" type="checkbox" checked />
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+
+            <div class="set-row">
+              <div class="set-label">
+                <span>探照灯深潜模式</span>
+                <small>柔和退暗非当前段落，只点亮正在阅读或编辑的块（z / Alt+Z）</small>
+              </div>
+              <label class="toggle-switch">
+                <input id="set-spotlight" type="checkbox" />
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+          </section>
+
+          <!-- Tab 3: 快捷键 -->
+          <section class="settings-panel" data-panel="shortcuts" hidden>
+            <div class="shortcuts-grid">
+              <section class="shortcuts-section">
+                <h3>全局（潜水 / 上浮通用）</h3>
+                <div class="sc-row"><span>偏好设置</span><kbd>⌘/Ctrl + ,</kbd></div>
+                <div class="sc-row"><span>添加本地文件</span><kbd>⌘/Ctrl + O</kbd></div>
+                <div class="sc-row"><span>添加本地文件夹</span><kbd>⌘/Ctrl + ⌥ + O</kbd></div>
+                <div class="sc-row"><span>潜望雷达（支持 :行号 直达）</span><kbd>⌘/Ctrl + K</kbd></div>
+                <div class="sc-row"><span>声呐跨文件全文搜索</span><kbd>⌘/Ctrl + ⇧ + F</kbd></div>
+                <div class="sc-row"><span>探照灯深潜模式</span><kbd>z / Alt + Z</kbd></div>
+                <div class="sc-row"><span>展开 / 收起左侧侧栏</span><kbd>⌘/Ctrl + \</kbd></div>
+                <div class="sc-row"><span>切换大纲 / 索引 / 文件区</span><kbd>⌘⇧O · ⌘⇧I · ⌘⇧E</kbd></div>
+                <div class="sc-row"><span>潜水 ⇄ 潜望 单手瞬切</span><kbd>⌘/Ctrl + E</kbd></div>
+                <div class="sc-row"><span>下潜 / 上浮 逐档切换</span><kbd>⌘[ / ⌘]</kbd></div>
+                <div class="sc-row"><span>直达 潜水 / 潜望 / 上浮</span><kbd>⌘1 / ⌘2 / ⌘3</kbd></div>
+                <div class="sc-row"><span>立即落盘（默认自动保存）</span><kbd>⌘/Ctrl + S</kbd></div>
+                <div class="sc-row"><span>开 / 关 Vim 编辑</span><kbd>Alt + V</kbd></div>
+                <div class="sc-row"><span>切换潜水艇主题</span><kbd>Alt + T</kbd></div>
+                <div class="sc-row"><span>放大 / 缩小 / 重置字号</span><kbd>⌘+ / ⌘- / ⌘0</kbd></div>
+                <div class="sc-row"><span>文档历史后退 / 前进</span><kbd>Alt + ← / →</kbd></div>
+              </section>
+              <section class="shortcuts-section">
+                <h3>潜水沉浸 &amp; 精准打击</h3>
+                <div class="sc-row"><span>潜水 / 潜望 / 上浮</span><kbd>p / s / e</kbd></div>
+                <div class="sc-row"><span>开关侧栏 / 文件区</span><kbd>t / f</kbd></div>
+                <div class="sc-row"><span>页内搜索（上下跳转）</span><kbd>/ · n / N</kbd></div>
+                <div class="sc-row"><span>深潜滚动 / 半页翻滚</span><kbd>j k · d u</kbd></div>
+                <div class="sc-row"><span>浮回水面 / 直抵海底</span><kbd>gg / G</kbd></div>
+                <div class="sc-row"><span>上一章 / 下一章</span><kbd>[ / ]</kbd></div>
+                <div class="sc-row"><span>精准上浮锁定该行</span><kbd>双击 / 点左侧 ⌖</kbd></div>
+                <div class="sc-row"><span>拖入文件直接打开</span><kbd>拖拽 .md 入窗</kbd></div>
+                <div class="sc-row"><span>打开快捷键页</span><kbd>? 或 ⌘/</kbd></div>
+                <div class="sc-row"><span>编辑粗体 / 斜体 / 代码</span><kbd>⌘B · ⌘I · ⌘⇧C</kbd></div>
+                <div class="sc-row"><span>插入链接 / 整行上下移</span><kbd>⌘⇧K · Alt+↑/↓</kbd></div>
+                <div class="sc-row"><span>Vim 落盘 / 重新下潜</span><kbd>:w · :q · :wq</kbd></div>
+                <div class="sc-row"><span>Vim 切潜望分屏</span><kbd>:sp / :vsp</kbd></div>
+              </section>
+            </div>
+          </section>
+        </div>
+
+        <div class="settings-footer">
+          <span id="settings-version" class="settings-version">潜水艇 · Submarine v0.2.0</span>
+          <button id="btn-reset-prefs" class="pill-btn" type="button">恢复默认</button>
+        </div>
+      </div>
+    </dialog>
+
+    <div id="mode-dock" class="mode-dock">
+      <button id="depth-meter" class="depth-meter" type="button" title="当前潜深 · 点击浮回海面顶部">00m</button>
+      <div id="mode-slider" class="mode-slider" data-row="2" role="tablist" aria-orientation="vertical" aria-label="航行深度拨杆（点击、上下拖动或滚轮切换）">
+        <div class="mode-thumb" aria-hidden="true"></div>
+        <button class="mode-btn" data-mode="edit" data-row="0" role="tab" type="button" title="上浮 · 专注全屏编辑 (e / ⌘3)">上浮</button>
+        <button class="mode-btn" data-mode="split" data-row="1" role="tab" type="button" title="潜望 · 分屏精准打击 (s / ⌘2 / ⌘E)">潜望</button>
+        <button class="mode-btn is-active" data-mode="preview" data-row="2" role="tab" type="button" title="潜水 · 沉浸阅读 (p / ⌘1 / ⌘E)">潜水</button>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

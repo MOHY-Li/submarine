@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP="/Applications/Submarine.app"
+if [[ ! -d "$APP" ]]; then
+  echo "Submarine.app not found at $APP" >&2
+  exit 1
+fi
+
+if [[ $# -eq 0 ]]; then
+  exec open -a "$APP"
+fi
+
+if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+  cat <<'EOF'
+Submarine (潜水艇) — Markdown 阅读与编辑器
+
+用法:
+  sub                      打开潜水艇（自动续潜上次文档）
+  sub <file.md | dir>      打开指定 Markdown 文件或目录
+  sub -s <file.md>         潜望分屏模式打开
+  sub -e <file.md>         上浮编辑模式打开
+  sub --theme abyss <file> 指定主题（auto / abyss / surface / logbook / trench）
+EOF
+  exit 0
+fi
+
+resolve_abs() {
+  local raw="$1"
+  if [[ "$raw" = /* ]]; then
+    printf '%s\n' "$raw"
+  elif [[ -e "$raw" ]]; then
+    local dir base
+    dir="$(cd "$(dirname "$raw")" && pwd -P)"
+    base="$(basename "$raw")"
+    if [[ "$raw" == "." ]]; then
+      printf '%s\n' "$(pwd -P)"
+    else
+      printf '%s/%s\n' "$dir" "$base"
+    fi
+  else
+    printf '%s/%s\n' "$(pwd -P)" "$raw"
+  fi
+}
+
+has_flags=0
+target=""
+args=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -e|--edit|-s|--split)
+      has_flags=1
+      args+=("$1")
+      shift
+      ;;
+    --theme)
+      has_flags=1
+      args+=("$1")
+      if [[ $# -ge 2 ]]; then
+        args+=("$2")
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    -*)
+      has_flags=1
+      args+=("$1")
+      shift
+      ;;
+    *)
+      abs="$(resolve_abs "$1")"
+      if [[ -z "$target" ]]; then
+        target="$abs"
+      fi
+      args+=("$abs")
+      shift
+      ;;
+  esac
+done
+
+# Single existing file/dir with no CLI flags: use macOS document-open event
+# so an already-running Submarine window switches cleanly in place.
+if [[ "$has_flags" -eq 0 && -n "$target" && -e "$target" && "${#args[@]}" -eq 1 ]]; then
+  exec open -a "$APP" "$target"
+fi
+
+exec open -a "$APP" --args "${args[@]}"

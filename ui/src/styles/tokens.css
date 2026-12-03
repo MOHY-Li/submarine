@@ -1,0 +1,165 @@
+/* 潜水艇 (Submarine) — Maritime Precision Design Tokens & Themes */
+
+:root {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei UI", "Noto Sans CJK SC", "Segoe UI", sans-serif;
+  --font-serif: "Newsreader", "Iowan Old Style", "Palatino Linotype", "Songti SC",
+    "Source Han Serif SC", "Noto Serif CJK SC", Georgia, serif;
+  --font-kai: "LXGW WenKai", "Kaiti SC", "STKaiti", "BiauKai", "Songti SC", Georgia, serif;
+  --font-mono: "Maple Mono NF CN", "JetBrainsMono Nerd Font", "JetBrains Mono", "Maple Mono",
+    "SF Mono", ui-monospace, "Cascadia Code", "Fira Code", Menlo, Consolas, "PingFang SC", monospace;
+
+  --font-body: var(--font-sans);
+  --font-size: 16.5px;
+  --editor-font-size: 14.5px;
+  --line-height: 1.78;
+  --content-width: 720px;
+  --sidebar-width: 248px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --topbar-height: 40px;
+}
+
+:root[data-platform="macos"] {
+  --topbar-height: 32px;
+}
+
+:root[data-font="serif"] {
+  --font-body: var(--font-serif);
+}
+
+:root[data-font="kai"] {
+  --font-body: var(--font-kai);
+}
+
+:root[data-font="maple"],
+:root[data-font="mono"] {
+  --font-body: var(--font-mono);
+}
+
+:root[data-width="wide"] {
+  --content-width: 860px;
+}
+
+:root[data-width="full"] {
+  --content-width: 1020px;
+}
+
+/* 1. Abyss — 深海潜航（默认暗色主题） */
+:root,
+:root[data-theme="abyss"] {
+  color-scheme: dark;
+  --theme-kind: dark;
+  --bg: #0b1218;
+  --bg-subtle: #101922;
+  --bg-elevated: rgba(15, 24, 33, 0.9);
+  --bg-code: #0f1821;
+  --bg-editor: #080e14;
+  --fg: #dce5ee;
+  --fg-muted: #8fa3b7;
+  --fg-subtle: #5a7086;
+  --border: color-mix(in srgb, #9dc3dd 11%, transparent);
+  --border-strong: color-mix(in srgb, #9dc3dd 20%, transparent);
+  --accent: #4ab7c9;
+  --accent-glow: rgba(74, 183, 201, 0.45);
+  --accent-soft: color-mix(in srgb, #4ab7c9 15%, transparent);
+  --selection: color-mix(in srgb, #4ab7c9 26%, transparent);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --shadow-float: 0 20px 54px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(157, 195, 221, 0.08);
+
+  --callout-note: #4ab7c9;
+  --callout-tip: #4bc995;
+  --callout-important: #9d94ff;
+  --callout-warning: #e3aa4f;
+  --callout-danger: #ee747a;
+  --callout-quote: #7f95ab;
+}
+
+/* 2. Surface — 海面澄光（默认亮色主题） */
+:root[data-theme="surface"] {
+  color-scheme: light;
+  --theme-kind: light;
+  --bg: #f7f9fa;
+  --bg-subtle: #eef3f6;
+  --bg-elevated: rgba(247, 249, 250, 0.9);
+  --bg-code: #edf2f5;
+  --bg-editor: #f2f6f8;
+  --fg: #15222e;
+  --fg-muted: #4b5f71;
+  --fg-subtle: #7f93a4;
+  --border: color-mix(in srgb, #15222e 9%, transparent);
+  --border-strong: color-mix(in srgb, #15222e 17%, transparent);
+  --accent: #16748c;
+  --accent-glow: rgba(22, 116, 140, 0.35);
+  --accent-soft: color-mix(in srgb, #16748c 11%, transparent);
+  --selection: color-mix(in srgb, #16748c 19%, transparent);
+  --shadow-sm: 0 1px 2px rgba(21, 34, 46, 0.05);
+  --shadow-float: 0 16px 44px rgba(21, 34, 46, 0.13), 0 1px 3px rgba(21, 34, 46, 0.06);
+
+  --callout-note: #16748c;
+  --callout-tip: #1e875c;
+  --callout-important: #6b52b5;
+  --callout-warning: #c4761c;
+  --callout-danger: #c43f46;
+  --callout-quote: #5d7285;
+}
+
+/* 3. Logbook — 航海日志暖纸 */
+:root[data-theme="logbook"] {
+  color-scheme: light;
+  --theme-kind: light;
+  --bg: #f9f6f0;
+  --bg-subtle: #f1ece2;
+  --bg-elevated: rgba(249, 246, 240, 0.9);
+  --bg-code: #efeae0;
+  --bg-editor: #f5f1e8;
+  --fg: #24201c;
+  --fg-muted: #5f5850;
+  --fg-subtle: #91877b;
+  --border: color-mix(in srgb, #24201c 9%, transparent);
+  --border-strong: color-mix(in srgb, #24201c 17%, transparent);
+  --accent: #9a5d36;
+  --accent-glow: rgba(154, 93, 54, 0.32);
+  --accent-soft: color-mix(in srgb, #9a5d36 12%, transparent);
+  --selection: color-mix(in srgb, #9a5d36 20%, transparent);
+  --shadow-sm: 0 1px 2px rgba(36, 32, 28, 0.05);
+  --shadow-float: 0 16px 42px rgba(36, 32, 28, 0.13), 0 1px 3px rgba(36, 32, 28, 0.06);
+
+  --callout-note: #2e6b85;
+  --callout-tip: #2d7d57;
+  --callout-important: #7a50a3;
+  --callout-warning: #b56d1f;
+  --callout-danger: #b53d3d;
+  --callout-quote: #736b62;
+}
+
+/* 4. Trench — 海沟极夜（琥珀仪表） */
+:root[data-theme="trench"] {
+  color-scheme: dark;
+  --theme-kind: dark;
+  --bg: #080b0f;
+  --bg-subtle: #0e1319;
+  --bg-elevated: rgba(14, 19, 25, 0.92);
+  --bg-code: #0d1218;
+  --bg-editor: #06090c;
+  --fg: #d6dde6;
+  --fg-muted: #8b96a5;
+  --fg-subtle: #576271;
+  --border: color-mix(in srgb, #d6dde6 9%, transparent);
+  --border-strong: color-mix(in srgb, #d6dde6 17%, transparent);
+  --accent: #d49b54;
+  --accent-glow: rgba(212, 155, 84, 0.4);
+  --accent-soft: color-mix(in srgb, #d49b54 15%, transparent);
+  --selection: color-mix(in srgb, #d49b54 25%, transparent);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.38);
+  --shadow-float: 0 20px 56px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(214, 221, 230, 0.06);
+
+  --callout-note: #63a4cf;
+  --callout-tip: #57b887;
+  --callout-important: #b18ee0;
+  --callout-warning: #d49b54;
+  --callout-danger: #df6f75;
+  --callout-quote: #8490a0;
+}

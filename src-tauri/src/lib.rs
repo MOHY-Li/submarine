@@ -1,0 +1,1320 @@
+mod render;
+mod watcher;
+
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use tauri::http::{Response as HttpResponse, StatusCode, header};
+use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use tauri_plugin_dialog::DialogExt;
+
+use crate::render::{RenderedDoc, fnv1a64_hex, percent_decode, render_markdown};
+use crate::watcher::{DocWatcher, SelfWriteRecord, file_mtime};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const WELCOME_DOC: &str = r#"---
+title: 潜水艇 · Submarine
+subtitle: 潜水沉浸阅读 · 上浮精准打击
+tags: [Markdown, Rust, Tauri, Vim]
+---
+
+# 潜水艇 · Submarine
+
+> [!TIP] 欢迎登艇
+> 直接把任意 `.md` 文件**拖进窗口**，或按 `⌘O` 打开本地文档；也可双击 Finder 中的 `.md` 文件直接启动潜水艇。
+
+**潜水艇**是一款坚持「少就是多」的跨平台独立桌面 Markdown 阅读与编辑器：Rust 原生承载 `comrak` 渲染与目录监听，零 UI 框架前端专攻排版质感与无延迟交互。
+
+## 航行哲学
+
+- **潜水（`p` / `⌘1`）**：沉浸式阅读。顶部 2px 声呐进度线与等宽潜深计 `00m`–`100m` 静默随行，侧栏支持原地一键开合。
+- **潜望（`s` / `⌘2` / `⌘E`）**：精准打击分屏。滑过任意段落左侧点击准星 `⌖`、双击段落、或按 `⌘K` 输入 `:行号`，瞬间上浮锁定对应源码行并同步声呐追踪轨。
+- **上浮（`e` / `⌘3`）**：全屏专注写作。无保存按钮，停笔 650ms 静默原子落盘；按 `Alt + V` 随时热切换 **Vim 模式**（支持 `:w` / `:q` / `:wq` / `:sp`）。
+
+## 流程图与图表（点击可放大缩放）
+
+```mermaid
+flowchart LR
+    A["拖入 / ⌘O 打开文档"] --> B["Rust comrak 原生解析"]
+    B --> C{"三档弹簧拨片"}
+    C -->|"潜水 p"| D["沉浸排印 + 固定大纲"]
+    C -->|"潜望 ⌘E"| E["CodeMirror 6 + Vim"]
+    E -->|"110ms 实时"| B
+    E -->|"650ms 自动落盘"| F["同目录原子保存"]
+```
+
+```mermaid
+sequenceDiagram
+    participant E as 外部编辑器
+    participant W as Rust notify 监听
+    participant S as Submarine 原生窗口
+    E->>W: 原子替换保存
+    W->>W: 85ms 防抖 + comrak 渲染
+    W-->>S: 原生事件推送 HTML + TOC
+    S->>S: morphdom 局部更新（零闪烁保滚动）
+```
+
+## 代码高亮与数学公式
+
+```rust
+use comrak::{Arena, Options, parse_document};
+
+pub fn parse_ast_nodes(input: &str) -> usize {
+    let arena = Arena::new();
+    let root = parse_document(&arena, input, &Options::default());
+    root.descendants().count()
+}
+```
+
+行内公式如欧拉恒等式 $e^{i\pi} + 1 = 0$，以及独立公式块：
+
+$$
+\mathcal{L}(\theta) = -\frac{1}{N}\sum_{i=1}^{N} \log p_\theta(y_i \mid x_i)
+$$
+
+## 常用快捷键
+
+| 快捷键 | 作用域 | 说明 |
+|---|---|---|
+| `⌘/Ctrl + O` | 全局 | 打开本地 Markdown 文件（或直接拖入窗口） |
+| `⌘/Ctrl + E` | 全局 | `潜水 ⇄ 潜望` 单手一键瞬切 |
+| `⌘/Ctrl + [` / `]` | 全局 | 逐档下潜 / 上浮 |
+| `⌘/Ctrl + B` | 全局 | 展开 / 收起左侧固定侧栏 |
+| `Alt + V` | 全局 | 开启 / 关闭编辑器 Vim 模式 |
+| `Alt + T` | 全局 | 循环切换 Abyss / Surface / Logbook / Trench 主题 |
+| `⌘/Ctrl + K` | 全局 | 潜望雷达命令面板（支持 `:行号` 精准上浮） |
+| `⌘/Ctrl + /` 或 `?` | 全局 / 潜水 | 查看完整快捷键速查 |
+"#;
+
+#[derive(Debug, Clone)]
+enum DocSource {
+    File(PathBuf),
+    Virtual {
+        name: String,
+        base_dir: PathBuf,
+        content: String,
+        readonly: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppConfig {
+    initial_mode: String,
+    initial_theme: Option<String>,
+    version: String,
+    platform: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DocResponse {
+    path: String,
+    name: String,
+    base_dir: String,
+    raw: String,
+    mtime: u64,
+    readonly: bool,
+    exists: bool,
+    rendered: RenderedDoc,
+    config: AppConfig,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveResponse {
+    path: String,
+    mtime: u64,
+    rendered: RenderedDoc,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DocListEntry {
+    path: String,
+    rel_path: String,
+    name: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PathInfo {
+    path: String,
+    name: String,
+    is_dir: bool,
+    exists: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchHit {
+    path: String,
+    file_name: String,
+    rel_path: String,
+    line: usize,
+    before: String,
+    matched: String,
+    after: String,
+}
+
+struct DesktopState {
+    root_dir: Mutex<PathBuf>,
+    current: Mutex<DocSource>,
+    watcher: Mutex<Option<DocWatcher>>,
+    self_write: Arc<Mutex<Option<SelfWriteRecord>>>,
+    config: AppConfig,
+}
+
+#[tauri::command]
+async fn read_doc(
+    state: State<'_, DesktopState>,
+    path: Option<String>,
+) -> Result<DocResponse, String> {
+    if let Some(req_path) = path.filter(|s| !s.trim().is_empty()) {
+        let base_dir = current_base_dir(&state);
+        let resolved = resolve_doc_path(&base_dir, &req_path);
+        let final_path = if resolved.is_dir() {
+            find_first_markdown(&resolved).unwrap_or(resolved)
+        } else {
+            resolved
+        };
+
+        if let Some(parent) = final_path.parent() {
+            if let Ok(mut root) = state.root_dir.lock() {
+                *root = parent.to_path_buf();
+            }
+        }
+        if let Ok(mut cur) = state.current.lock() {
+            *cur = DocSource::File(final_path.clone());
+        }
+        if let Ok(mut w) = state.watcher.lock() {
+            if let Some(watcher) = w.as_mut() {
+                watcher.watch_file(Some(&final_path));
+            }
+        }
+    }
+
+    let source = state
+        .current
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?
+        .clone();
+    let config = state.config.clone();
+
+    match source {
+        DocSource::File(path) => {
+            let exists = path.exists();
+            let raw = if exists {
+                tokio::fs::read_to_string(&path)
+                    .await
+                    .map_err(|e| format!("读取文件失败: {e}"))?
+            } else {
+                let title = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Untitled");
+                format!("# {title}\n\n")
+            };
+
+            let mtime = if exists { file_mtime(&path) } else { 0 };
+            let base_dir = path
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Untitled.md".to_string());
+
+            let raw_for_render = raw.clone();
+            let rendered = tokio::task::spawn_blocking(move || render_markdown(&raw_for_render))
+                .await
+                .map_err(|e| format!("渲染失败: {e}"))?;
+
+            Ok(DocResponse {
+                path: path.to_string_lossy().into_owned(),
+                name,
+                base_dir,
+                raw,
+                mtime,
+                readonly: false,
+                exists,
+                rendered,
+                config,
+            })
+        }
+        DocSource::Virtual {
+            name,
+            base_dir,
+            content,
+            readonly,
+        } => {
+            let raw_for_render = content.clone();
+            let rendered = tokio::task::spawn_blocking(move || render_markdown(&raw_for_render))
+                .await
+                .map_err(|e| format!("渲染失败: {e}"))?;
+
+            Ok(DocResponse {
+                path: name.clone(),
+                name,
+                base_dir: base_dir.to_string_lossy().into_owned(),
+                raw: content,
+                mtime: 0,
+                readonly,
+                exists: false,
+                rendered,
+                config,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+async fn render_preview(raw: String) -> Result<RenderedDoc, String> {
+    tokio::task::spawn_blocking(move || render_markdown(&raw))
+        .await
+        .map_err(|e| format!("渲染失败: {e}"))
+}
+
+#[tauri::command]
+async fn save_doc(
+    state: State<'_, DesktopState>,
+    path: String,
+    content: String,
+) -> Result<SaveResponse, String> {
+    let target = {
+        let cur = state
+            .current
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?
+            .clone();
+        match cur {
+            DocSource::File(p) => p,
+            DocSource::Virtual { .. } => {
+                return Err("内置指南为只读文档，请拖入或打开本地 .md 文件".to_string());
+            }
+        }
+    };
+
+    if !path.is_empty() && Path::new(&path) != target.as_path() {
+        return Err("目标文件路径不匹配".to_string());
+    }
+
+    let hash = fnv1a64_hex(content.as_bytes());
+    if let Ok(mut sw) = state.self_write.lock() {
+        *sw = Some(SelfWriteRecord {
+            path: target.clone(),
+            hash,
+            at: Instant::now(),
+        });
+    }
+
+    atomic_write(&target, content.as_bytes())
+        .await
+        .map_err(|e| format!("保存失败: {e}"))?;
+
+    if let Ok(mut w) = state.watcher.lock() {
+        if let Some(watcher) = w.as_mut() {
+            watcher.watch_file(Some(&target));
+        }
+    }
+
+    let mtime = file_mtime(&target);
+    let rendered = tokio::task::spawn_blocking(move || render_markdown(&content))
+        .await
+        .map_err(|e| format!("渲染失败: {e}"))?;
+
+    Ok(SaveResponse {
+        path: target.to_string_lossy().into_owned(),
+        mtime,
+        rendered,
+    })
+}
+
+#[tauri::command]
+async fn list_docs(
+    state: State<'_, DesktopState>,
+    dir: Option<String>,
+) -> Result<Vec<DocListEntry>, String> {
+    // Never scan disk when viewing the built-in virtual guide.
+    let is_virtual = state
+        .current
+        .lock()
+        .ok()
+        .is_some_and(|g| matches!(*g, DocSource::Virtual { .. }));
+    if is_virtual && dir.as_deref().unwrap_or("").trim().is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let base_dir = dir
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| current_base_dir(&state));
+    if base_dir.as_os_str().is_empty() {
+        return Ok(Vec::new());
+    }
+    let normalized = normalize_path(&base_dir);
+    if is_broad_system_dir(&normalized) {
+        return Ok(Vec::new());
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let mut results = Vec::new();
+        let mut visited = HashSet::new();
+        collect_markdown_files(&normalized, &normalized, 0, 2, 250, &mut visited, &mut results);
+        results.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        results
+    })
+    .await
+    .map_err(|e| format!("扫描目录失败: {e}"))
+}
+
+#[tauri::command]
+async fn search_docs(
+    state: State<'_, DesktopState>,
+    query: String,
+    dirs: Vec<String>,
+    files: Vec<String>,
+) -> Result<Vec<SearchHit>, String> {
+    let trimmed = query.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let current_source = state.current.lock().ok().map(|g| g.clone());
+    let cur_base = current_base_dir(&state);
+
+    tokio::task::spawn_blocking(move || {
+        const MAX_FILES: usize = 400;
+        const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+        const MAX_TOTAL_HITS: usize = 80;
+        const MAX_HITS_PER_FILE: usize = 6;
+
+        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+        let mut targets: Vec<(PathBuf, String, String)> = Vec::new();
+
+        let mut push_file = |p: PathBuf, rel: String| {
+            if targets.len() >= MAX_FILES {
+                return;
+            }
+            let norm = normalize_path(&p);
+            if !seen_paths.insert(norm.clone()) {
+                return;
+            }
+            let name = norm
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| rel.clone());
+            targets.push((norm, name, rel));
+        };
+
+        // 1. Prioritize explicitly added folders
+        for dir_str in dirs {
+            let dir = normalize_path(Path::new(&dir_str));
+            if dir.as_os_str().is_empty() || !dir.is_dir() || is_broad_system_dir(&dir) {
+                continue;
+            }
+            let root_name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut entries = Vec::new();
+            let mut visited = HashSet::new();
+            collect_markdown_files(&dir, &dir, 0, 3, MAX_FILES, &mut visited, &mut entries);
+            entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            for e in entries {
+                let rel = if root_name.is_empty() {
+                    e.rel_path
+                } else {
+                    format!("{root_name}/{}", e.rel_path)
+                };
+                push_file(PathBuf::from(e.path), rel);
+            }
+        }
+
+        // 2. Explicitly added standalone files
+        for file_str in files {
+            let p = normalize_path(Path::new(&file_str));
+            if p.is_file() {
+                let rel = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| file_str.clone());
+                push_file(p, rel);
+            }
+        }
+
+        // 3. Current active file & its directory (if real file on disk)
+        if let Some(DocSource::File(cur_file)) = current_source {
+            if cur_file.is_file() {
+                let rel = cur_file
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                push_file(cur_file, rel);
+            }
+            let base_norm = normalize_path(&cur_base);
+            if !base_norm.as_os_str().is_empty()
+                && base_norm.is_dir()
+                && !is_broad_system_dir(&base_norm)
+            {
+                let mut entries = Vec::new();
+                let mut visited = HashSet::new();
+                collect_markdown_files(
+                    &base_norm,
+                    &base_norm,
+                    0,
+                    2,
+                    MAX_FILES,
+                    &mut visited,
+                    &mut entries,
+                );
+                entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+                for e in entries {
+                    push_file(PathBuf::from(e.path), e.rel_path);
+                }
+            }
+        }
+
+        let mut hits = Vec::new();
+        for (path, file_name, rel_path) in targets {
+            if hits.len() >= MAX_TOTAL_HITS {
+                break;
+            }
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if meta.len() > MAX_FILE_BYTES {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let path_str = path.to_string_lossy().into_owned();
+            let remaining = MAX_TOTAL_HITS - hits.len();
+            let cap = remaining.min(MAX_HITS_PER_FILE);
+            search_in_text(&path_str, &file_name, &rel_path, &content, &trimmed, cap, &mut hits);
+        }
+        hits
+    })
+    .await
+    .map_err(|e| format!("跨文件搜索失败: {e}"))
+}
+
+fn search_in_text(
+    path: &str,
+    file_name: &str,
+    rel_path: &str,
+    content: &str,
+    query: &str,
+    max_hits: usize,
+    out: &mut Vec<SearchHit>,
+) {
+    let q_lower = query.to_lowercase();
+    let q_chars: Vec<char> = q_lower.chars().collect();
+    if q_chars.is_empty() {
+        return;
+    }
+
+    let mut found = 0usize;
+    for (idx, raw_line) in content.lines().enumerate() {
+        if found >= max_hits {
+            break;
+        }
+        let line_trimmed = raw_line.trim();
+        if line_trimmed.is_empty() {
+            continue;
+        }
+        let line_lower = line_trimmed.to_lowercase();
+        if !line_lower.contains(&q_lower) {
+            continue;
+        }
+
+        // Compute safe char-level before / matched / after window around the match.
+        let orig_chars: Vec<char> = line_trimmed.chars().collect();
+        let lower_chars: Vec<char> = orig_chars
+            .iter()
+            .map(|c| c.to_lowercase().next().unwrap_or(*c))
+            .collect();
+        let match_pos = lower_chars
+            .windows(q_chars.len())
+            .position(|w| w == q_chars.as_slice());
+
+        let (before, matched, after) = if let Some(pos) = match_pos {
+            let end = (pos + q_chars.len()).min(orig_chars.len());
+            let win_start = pos.saturating_sub(24);
+            let win_end = (end + 36).min(orig_chars.len());
+            let mut b: String = orig_chars[win_start..pos].iter().collect();
+            if win_start > 0 {
+                b.insert(0, '…');
+            }
+            let m: String = orig_chars[pos..end].iter().collect();
+            let mut a: String = orig_chars[end..win_end].iter().collect();
+            if win_end < orig_chars.len() {
+                a.push('…');
+            }
+            (b, m, a)
+        } else {
+            let cap = orig_chars.len().min(72);
+            let s: String = orig_chars[..cap].iter().collect();
+            (s, String::new(), String::new())
+        };
+
+        out.push(SearchHit {
+            path: path.to_string(),
+            file_name: file_name.to_string(),
+            rel_path: rel_path.to_string(),
+            line: idx + 1,
+            before,
+            matched,
+            after,
+        });
+        found += 1;
+    }
+}
+
+fn is_broad_system_dir(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return true;
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let home_norm = normalize_path(&home);
+        if path == home_norm {
+            return true;
+        }
+        // Avoid scanning top-level macOS TCC folders directly as a broad root.
+        for tcc_dir in ["Library", "Pictures", "Movies", "Music", "Applications"] {
+            if path == home_norm.join(tcc_dir) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[tauri::command]
+async fn pick_doc_file(app: AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .add_filter("Markdown", &["md", "markdown", "mdx", "txt"])
+        .pick_file(move |file| {
+            let picked = file.and_then(|f| f.into_path().ok());
+            let _ = tx.send(picked.map(|p| p.to_string_lossy().into_owned()));
+        });
+    rx.await.map_err(|_| "取消选择".to_string())
+}
+
+#[tauri::command]
+async fn pick_doc_folder(app: AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_folder(move |folder| {
+        let picked = folder.and_then(|f| f.into_path().ok());
+        let _ = tx.send(picked);
+    });
+    let picked = rx.await.map_err(|_| "取消选择".to_string())?;
+    if let Some(dir) = picked {
+        let norm = normalize_path(&dir);
+        if is_broad_system_dir(&norm) {
+            return Err("请选择具体子文件夹，避免扫描系统根目录或主目录".to_string());
+        }
+        return Ok(Some(norm.to_string_lossy().into_owned()));
+    }
+    Ok(None)
+}
+
+#[tauri::command]
+fn inspect_path(path: String) -> PathInfo {
+    let p = normalize_path(Path::new(&path));
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.clone());
+    PathInfo {
+        path: p.to_string_lossy().into_owned(),
+        name,
+        is_dir: p.is_dir(),
+        exists: p.exists(),
+    }
+}
+
+#[tauri::command]
+async fn list_system_fonts() -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(collect_system_fonts)
+        .await
+        .map_err(|e| format!("读取系统字体失败: {e}"))
+}
+
+#[cfg(target_os = "macos")]
+fn collect_system_fonts() -> Vec<String> {
+    use std::collections::BTreeSet;
+    use std::ffi::{CStr, c_char, c_void};
+
+    type CFArrayRef = *const c_void;
+    type CFStringRef = *const c_void;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreText", kind = "framework")]
+    unsafe extern "C" {
+        fn CTFontManagerCopyAvailableFontFamilyNames() -> CFArrayRef;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> *const c_void;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> bool;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    let mut set = BTreeSet::new();
+    unsafe {
+        let arr = CTFontManagerCopyAvailableFontFamilyNames();
+        if arr.is_null() {
+            return Vec::new();
+        }
+        let count = CFArrayGetCount(arr);
+        let mut buf = [0u8; 256];
+        for i in 0..count {
+            let item = CFArrayGetValueAtIndex(arr, i);
+            if item.is_null() {
+                continue;
+            }
+            if CFStringGetCString(
+                item,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            ) {
+                if let Ok(name) = CStr::from_ptr(buf.as_ptr() as *const c_char).to_str() {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with('.') {
+                        set.insert(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        CFRelease(arr);
+    }
+    set.into_iter().collect()
+}
+
+#[cfg(target_os = "linux")]
+fn collect_system_fonts() -> Vec<String> {
+    use std::collections::BTreeSet;
+    let Ok(out) = std::process::Command::new("fc-list")
+        .args([":", "family"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let mut set = BTreeSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        for part in line.split(',') {
+            let t = part.trim();
+            if !t.is_empty() {
+                set.insert(t.to_string());
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn collect_system_fonts() -> Vec<String> {
+    vec![
+        "Maple Mono NF CN",
+        "JetBrains Mono",
+        "Cascadia Code",
+        "Microsoft YaHei UI",
+        "Segoe UI",
+        "Georgia",
+        "Consolas",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+fn current_base_dir(state: &DesktopState) -> PathBuf {
+    let fallback = state
+        .root_dir
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_else(|| PathBuf::from("."));
+    state
+        .current
+        .lock()
+        .ok()
+        .map(|g| match &*g {
+            DocSource::File(p) => p.parent().map(Path::to_path_buf).unwrap_or(fallback.clone()),
+            DocSource::Virtual { base_dir, .. } => base_dir.clone(),
+        })
+        .unwrap_or(fallback)
+}
+
+fn resolve_doc_path(base_dir: &Path, req_path: &str) -> PathBuf {
+    let cleaned = req_path.replace('\\', "/");
+    let p = Path::new(&cleaned);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    };
+    normalize_path(&joined)
+}
+
+fn is_within_allowed_scope(root_dir: &Path, base_dir: &Path, target: &Path) -> bool {
+    let target_norm = normalize_path(target);
+    let root_norm = normalize_path(root_dir);
+    let base_norm = normalize_path(base_dir);
+    if target_norm.starts_with(&root_norm) || target_norm.starts_with(&base_norm) {
+        return true;
+    }
+    for anchor in [&root_norm, &base_norm] {
+        if let Some(p1) = anchor.parent() {
+            if p1.parent().is_some() && target_norm.starts_with(p1) {
+                return true;
+            }
+            if let Some(p2) = p1.parent() {
+                if p2.parent().is_some() && target_norm.starts_with(p2) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+async fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.exists() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(".submarine.{}.{nanos}.tmp", std::process::id());
+    let tmp_path = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(tmp_name);
+
+    tokio::fs::write(&tmp_path, bytes).await?;
+    if let Err(err) = tokio::fs::rename(&tmp_path, path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        tokio::fs::write(path, bytes).await.map_err(|_| err)?;
+    }
+    Ok(())
+}
+
+fn collect_markdown_files(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    limit: usize,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<DocListEntry>,
+) {
+    if depth > max_depth || out.len() >= limit {
+        return;
+    }
+    let Ok(canonical) = std::fs::canonicalize(dir) else {
+        return;
+    };
+    if !visited.insert(canonical) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= limit {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.')
+            || matches!(
+                name.as_str(),
+                "node_modules"
+                    | "target"
+                    | "dist"
+                    | "build"
+                    | "__pycache__"
+                    | "Library"
+                    | "Pictures"
+                    | "Movies"
+                    | "Music"
+                    | "Applications"
+            )
+        {
+            continue;
+        }
+        if path.is_dir() {
+            collect_markdown_files(root, &path, depth + 1, max_depth, limit, visited, out);
+        } else if is_markdown_file(&path) {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push(DocListEntry {
+                path: path.to_string_lossy().into_owned(),
+                rel_path: rel,
+                name,
+            });
+        }
+    }
+}
+
+fn is_markdown_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdx"))
+}
+
+fn find_first_markdown(dir: &Path) -> Option<PathBuf> {
+    for preferred in ["README.md", "readme.md", "index.md", "INDEX.md"] {
+        let p = dir.join(preferred);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_markdown_file(p))
+        .collect();
+    candidates.sort();
+    if let Some(first) = candidates.into_iter().next() {
+        return Some(first);
+    }
+    if is_broad_system_dir(&normalize_path(dir)) {
+        return None;
+    }
+    let mut nested = Vec::new();
+    let mut visited = HashSet::new();
+    collect_markdown_files(dir, dir, 0, 2, 32, &mut visited, &mut nested);
+    nested.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    nested.into_iter().next().map(|entry| PathBuf::from(entry.path))
+}
+
+fn initial_source_from_args() -> (DocSource, PathBuf, String, Option<String>) {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut target: Option<String> = None;
+    let mut initial_mode = "preview".to_string();
+    let mut initial_theme: Option<String> = None;
+
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        if arg.starts_with("-psn_") {
+            continue;
+        }
+        match arg.as_str() {
+            "-e" | "--edit" => initial_mode = "edit".to_string(),
+            "-s" | "--split" => initial_mode = "split".to_string(),
+            "--theme" => {
+                initial_theme = it.next();
+            }
+            other if !other.starts_with('-') => {
+                if target.is_none() {
+                    target = Some(other.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(raw_target) = target {
+        let abs = resolve_doc_path(&cwd, &raw_target);
+        if abs.is_dir() {
+            if let Some(found) = find_first_markdown(&abs) {
+                return (DocSource::File(found), abs, initial_mode, initial_theme);
+            }
+            return (
+                DocSource::Virtual {
+                    name: "潜水艇指南.md".to_string(),
+                    base_dir: abs.clone(),
+                    content: WELCOME_DOC.to_string(),
+                    readonly: true,
+                },
+                abs,
+                initial_mode,
+                initial_theme,
+            );
+        }
+        let root = abs
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| cwd.clone());
+        return (DocSource::File(abs), root, initial_mode, initial_theme);
+    }
+
+    (
+        DocSource::Virtual {
+            name: "潜水艇指南.md".to_string(),
+            base_dir: PathBuf::new(),
+            content: WELCOME_DOC.to_string(),
+            readonly: true,
+        },
+        PathBuf::new(),
+        initial_mode,
+        initial_theme,
+    )
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(percent_decode(v));
+            }
+        }
+    }
+    None
+}
+
+fn mime_for_path(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        _ => "application/octet-stream",
+    }
+}
+
+fn build_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let open_item = MenuItemBuilder::with_id("open_file", "添加文件…")
+        .accelerator("CmdOrCtrl+O")
+        .build(app)?;
+
+    let open_folder_item = MenuItemBuilder::with_id("open_folder", "添加文件夹…")
+        .accelerator("CmdOrCtrl+Alt+O")
+        .build(app)?;
+
+    let settings_item = MenuItemBuilder::with_id("open_settings", "偏好设置…")
+        .accelerator("CmdOrCtrl+,")
+        .build(app)?;
+
+    let file_menu = SubmenuBuilder::new(app, "文件")
+        .item(&open_item)
+        .item(&open_folder_item)
+        .separator()
+        .item(&PredefinedMenuItem::close_window(app, Some("关闭窗口"))?)
+        .build()?;
+
+    let edit_menu = SubmenuBuilder::new(app, "编辑")
+        .item(&PredefinedMenuItem::undo(app, None)?)
+        .item(&PredefinedMenuItem::redo(app, None)?)
+        .separator()
+        .item(&PredefinedMenuItem::cut(app, None)?)
+        .item(&PredefinedMenuItem::copy(app, None)?)
+        .item(&PredefinedMenuItem::paste(app, None)?)
+        .item(&PredefinedMenuItem::select_all(app, None)?)
+        .build()?;
+
+    let window_menu = SubmenuBuilder::new(app, "窗口")
+        .item(&PredefinedMenuItem::minimize(app, None)?)
+        .item(&PredefinedMenuItem::maximize(app, None)?)
+        .item(&PredefinedMenuItem::fullscreen(app, None)?)
+        .build()?;
+
+    let mut builder = MenuBuilder::new(app);
+    #[cfg(target_os = "macos")]
+    {
+        let app_menu = SubmenuBuilder::new(app, "Submarine")
+            .item(&PredefinedMenuItem::about(app, Some("关于潜水艇"), None)?)
+            .separator()
+            .item(&settings_item)
+            .separator()
+            .item(&PredefinedMenuItem::hide(app, None)?)
+            .item(&PredefinedMenuItem::hide_others(app, None)?)
+            .item(&PredefinedMenuItem::show_all(app, None)?)
+            .separator()
+            .item(&PredefinedMenuItem::quit(app, Some("退出潜水艇"))?)
+            .build()?;
+        builder = builder.item(&app_menu);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    let file_menu = SubmenuBuilder::new(app, "文件")
+        .item(&open_item)
+        .item(&open_folder_item)
+        .item(&settings_item)
+        .separator()
+        .item(&PredefinedMenuItem::close_window(app, Some("关闭窗口"))?)
+        .build()?;
+
+    builder
+        .item(&file_menu)
+        .item(&edit_menu)
+        .item(&window_menu)
+        .build()
+}
+
+pub fn run() {
+    let (initial_source, root_dir, initial_mode, initial_theme) = initial_source_from_args();
+    let platform = std::env::consts::OS.to_string();
+    let self_write = Arc::new(Mutex::new(None));
+
+    let app = tauri::Builder::default()
+        .manage(DesktopState {
+            root_dir: Mutex::new(root_dir),
+            current: Mutex::new(initial_source),
+            watcher: Mutex::new(None),
+            self_write,
+            config: AppConfig {
+                initial_mode,
+                initial_theme,
+                version: VERSION.to_string(),
+                platform,
+            },
+        })
+        .plugin(tauri_plugin_dialog::init())
+        .register_asynchronous_uri_scheme_protocol("subasset", |ctx, request, responder| {
+            let Some(state) = ctx.app_handle().try_state::<DesktopState>() else {
+                responder.respond(
+                    HttpResponse::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(Vec::new())
+                        .unwrap(),
+                );
+                return;
+            };
+            let query = request.uri().query().unwrap_or("");
+            let Some(rel) = query_param(query, "p") else {
+                responder.respond(
+                    HttpResponse::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .body(Vec::new())
+                        .unwrap(),
+                );
+                return;
+            };
+
+            let base_dir = current_base_dir(&state);
+            let root = state
+                .root_dir
+                .lock()
+                .ok()
+                .map(|g| g.clone())
+                .unwrap_or_else(|| base_dir.clone());
+            let target = resolve_doc_path(&base_dir, &rel);
+
+            if !is_within_allowed_scope(&root, &base_dir, &target) {
+                responder.respond(
+                    HttpResponse::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .body(Vec::new())
+                        .unwrap(),
+                );
+                return;
+            }
+
+            tauri::async_runtime::spawn(async move {
+                let response = match tokio::fs::read(&target).await {
+                    Ok(bytes) => HttpResponse::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, mime_for_path(&target))
+                        .header(header::CACHE_CONTROL, "private, max-age=2")
+                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                        .body(bytes)
+                        .unwrap(),
+                    Err(_) => HttpResponse::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Vec::new())
+                        .unwrap(),
+                };
+                responder.respond(response);
+            });
+        })
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            if let Ok(menu) = build_app_menu(&handle) {
+                let _ = app.set_menu(menu);
+            }
+            app.on_menu_event(|app_handle, event| match event.id().as_ref() {
+                "open_file" => {
+                    let _ = app_handle.emit("menu_open_file", ());
+                }
+                "open_folder" => {
+                    let _ = app_handle.emit("menu_open_folder", ());
+                }
+                "open_settings" => {
+                    let _ = app_handle.emit("menu_open_settings", ());
+                }
+                _ => {}
+            });
+
+            let state = app.state::<DesktopState>();
+            let mut watcher =
+                DocWatcher::new(handle.clone(), Arc::clone(&state.self_write)).ok();
+            let active_file = state.current.lock().ok().and_then(|g| match &*g {
+                DocSource::File(p) => Some(p.clone()),
+                DocSource::Virtual { .. } => None,
+            });
+            if let (Some(w), Some(path)) = (watcher.as_mut(), active_file.as_ref()) {
+                w.watch_file(Some(path));
+            }
+            if let Ok(mut w_slot) = state.watcher.lock() {
+                *w_slot = watcher;
+            }
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            read_doc,
+            render_preview,
+            save_doc,
+            list_docs,
+            search_docs,
+            pick_doc_file,
+            pick_doc_folder,
+            inspect_path,
+            list_system_fonts
+        ])
+        .build(tauri::generate_context!())
+        .expect("failed to build Submarine app");
+
+    app.run(|app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let RunEvent::Opened { urls } = event {
+            if let Some(url) = urls.into_iter().next() {
+                if let Ok(path) = url.to_file_path() {
+                    let final_path = if path.is_dir() {
+                        find_first_markdown(&path).unwrap_or(path)
+                    } else {
+                        path
+                    };
+                    // Update shared state immediately so cold-start `read_doc(None)` also opens it.
+                    if let Some(state) = app_handle.try_state::<DesktopState>() {
+                        if let Some(parent) = final_path.parent() {
+                            if let Ok(mut root) = state.root_dir.lock() {
+                                *root = parent.to_path_buf();
+                            }
+                        }
+                        if let Ok(mut cur) = state.current.lock() {
+                            *cur = DocSource::File(final_path.clone());
+                        }
+                        if let Ok(mut w) = state.watcher.lock() {
+                            if let Some(watcher) = w.as_mut() {
+                                watcher.watch_file(Some(&final_path));
+                            }
+                        }
+                    }
+                    let path_str = final_path.to_string_lossy().into_owned();
+                    let _ = app_handle.emit("open_doc", path_str);
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_check_blocks_unrelated_system_paths() {
+        let root = Path::new("/Users/demo/projects/notes");
+        let base = Path::new("/Users/demo/projects/notes/sub");
+        assert!(is_within_allowed_scope(
+            root,
+            base,
+            Path::new("/Users/demo/projects/notes/sub/a.png")
+        ));
+        assert!(is_within_allowed_scope(
+            root,
+            base,
+            Path::new("/Users/demo/projects/shared/logo.svg")
+        ));
+        assert!(!is_within_allowed_scope(
+            root,
+            base,
+            Path::new("/etc/passwd")
+        ));
+    }
+
+    #[test]
+    fn broad_system_dir_guard_blocks_home_and_root() {
+        assert!(is_broad_system_dir(Path::new("/")));
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            assert!(is_broad_system_dir(&home));
+            assert!(is_broad_system_dir(&home.join("Library")));
+            assert!(!is_broad_system_dir(&home.join("Desktop/Code/submarine")));
+        }
+    }
+
+    #[test]
+    fn system_fonts_discovery_works() {
+        let fonts = collect_system_fonts();
+        assert!(!fonts.is_empty());
+    }
+
+    #[test]
+    fn search_in_text_extracts_utf8_safe_snippets() {
+        let content = "# 潜水艇航海日志\n\n这是一段包含 Submarine 声呐扫频测试的长句子，用来确认中文与英文混合检索时截断不会崩溃。\n第二行也有 submarine 匹配。\n";
+        let mut hits = Vec::new();
+        search_in_text("/tmp/log.md", "log.md", "notes/log.md", content, "submarine", 5, &mut hits);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].line, 3);
+        assert_eq!(hits[0].matched, "Submarine");
+        assert!(hits[0].before.contains("包含 "));
+        assert!(hits[0].after.contains(" 声呐"));
+        assert_eq!(hits[1].line, 4);
+        assert_eq!(hits[1].matched, "submarine");
+    }
+}
