@@ -2,19 +2,22 @@ mod render;
 mod updater;
 mod watcher;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tauri::http::{Response as HttpResponse, StatusCode, header};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(target_os = "macos")]
+use tauri::RunEvent;
 use tauri_plugin_dialog::DialogExt;
 
 use crate::render::{RenderedDoc, fnv1a64_hex, percent_decode, render_markdown};
-use crate::watcher::{DocWatcher, SelfWriteRecord, file_mtime};
+use crate::watcher::{DocWatcher, SelfWriteRing, async_file_mtime, record_self_write};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -166,8 +169,11 @@ struct SearchHit {
 struct DesktopState {
     root_dir: Mutex<PathBuf>,
     current: Mutex<DocSource>,
+    opened_files: Mutex<HashSet<PathBuf>>,
     watcher: Mutex<Option<DocWatcher>>,
-    self_write: Arc<Mutex<Option<SelfWriteRecord>>>,
+    self_write: SelfWriteRing,
+    save_lock: tokio::sync::Mutex<()>,
+    frontend_ready: AtomicBool,
     config: AppConfig,
 }
 
@@ -176,15 +182,43 @@ async fn read_doc(
     state: State<'_, DesktopState>,
     path: Option<String>,
 ) -> Result<DocResponse, String> {
+    state.frontend_ready.store(true, Ordering::Release);
+    let config = state.config.clone();
+
     if let Some(req_path) = path.filter(|s| !s.trim().is_empty()) {
         let base_dir = current_base_dir(&state);
         let resolved = resolve_doc_path(&base_dir, &req_path);
         let final_path = if resolved.is_dir() {
-            find_first_markdown(&resolved).unwrap_or(resolved)
+            find_first_markdown(&resolved)
+                .ok_or_else(|| "该目录下暂未找到 Markdown 文件".to_string())?
         } else {
             resolved
         };
 
+        let exists = final_path.exists();
+        let raw = if exists {
+            tokio::fs::read_to_string(&final_path)
+                .await
+                .map_err(|e| format!("读取文件失败: {e}"))?
+        } else {
+            let title = final_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Untitled");
+            format!("# {title}\n\n")
+        };
+
+        let mtime = if exists {
+            async_file_mtime(&final_path).await
+        } else {
+            0
+        };
+        let raw_for_render = raw.clone();
+        let rendered = tokio::task::spawn_blocking(move || render_markdown(&raw_for_render))
+            .await
+            .map_err(|e| format!("渲染失败: {e}"))?;
+
+        // Commit shared state only after reading and rendering succeed.
         if let Some(parent) = final_path.parent() {
             if let Ok(mut root) = state.root_dir.lock() {
                 *root = parent.to_path_buf();
@@ -193,11 +227,35 @@ async fn read_doc(
         if let Ok(mut cur) = state.current.lock() {
             *cur = DocSource::File(final_path.clone());
         }
+        if let Ok(mut opened) = state.opened_files.lock() {
+            opened.insert(normalize_path(&final_path));
+        }
         if let Ok(mut w) = state.watcher.lock() {
             if let Some(watcher) = w.as_mut() {
                 watcher.watch_file(Some(&final_path));
             }
         }
+
+        let base_dir_str = final_path
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let name = final_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled.md".to_string());
+
+        return Ok(DocResponse {
+            path: final_path.to_string_lossy().into_owned(),
+            name,
+            base_dir: base_dir_str,
+            raw,
+            mtime,
+            readonly: false,
+            exists,
+            rendered,
+            config,
+        });
     }
 
     let source = state
@@ -205,10 +263,12 @@ async fn read_doc(
         .lock()
         .map_err(|_| "State lock poisoned".to_string())?
         .clone();
-    let config = state.config.clone();
 
     match source {
         DocSource::File(path) => {
+            if let Ok(mut opened) = state.opened_files.lock() {
+                opened.insert(normalize_path(&path));
+            }
             let exists = path.exists();
             let raw = if exists {
                 tokio::fs::read_to_string(&path)
@@ -222,7 +282,11 @@ async fn read_doc(
                 format!("# {title}\n\n")
             };
 
-            let mtime = if exists { file_mtime(&path) } else { 0 };
+            let mtime = if exists {
+                async_file_mtime(&path).await
+            } else {
+                0
+            };
             let base_dir = path
                 .parent()
                 .map(|p| p.to_string_lossy().into_owned())
@@ -288,44 +352,64 @@ async fn save_doc(
     path: String,
     content: String,
 ) -> Result<SaveResponse, String> {
-    let target = {
+    let _save_guard = state.save_lock.lock().await;
+
+    let current_file = {
         let cur = state
             .current
             .lock()
             .map_err(|_| "State lock poisoned".to_string())?
             .clone();
         match cur {
-            DocSource::File(p) => p,
-            DocSource::Virtual { .. } => {
-                return Err("内置指南为只读文档，请拖入或打开本地 .md 文件".to_string());
-            }
+            DocSource::File(p) => Some(p),
+            DocSource::Virtual { .. } => None,
         }
     };
 
-    if !path.is_empty() && Path::new(&path) != target.as_path() {
-        return Err("目标文件路径不匹配".to_string());
-    }
+    let target = if path.trim().is_empty() {
+        current_file
+            .clone()
+            .ok_or_else(|| "内置指南为只读文档，请拖入或打开本地 .md 文件".to_string())?
+    } else {
+        let req = normalize_path(Path::new(&path));
+        let matches_current = current_file
+            .as_ref()
+            .is_some_and(|p| normalize_path(p) == req);
+        let was_opened = state
+            .opened_files
+            .lock()
+            .ok()
+            .is_some_and(|set| set.contains(&req));
+        if !matches_current && !was_opened {
+            return Err("目标文件路径未在当前会话中打开，拒绝写入".to_string());
+        }
+        req
+    };
 
     let hash = fnv1a64_hex(content.as_bytes());
-    if let Ok(mut sw) = state.self_write.lock() {
-        *sw = Some(SelfWriteRecord {
-            path: target.clone(),
-            hash,
-            at: Instant::now(),
-        });
+    let real_target = resolve_write_target(&target);
+    record_self_write(&state.self_write, target.clone(), hash.clone());
+    if real_target != target {
+        record_self_write(&state.self_write, real_target, hash);
     }
 
     atomic_write(&target, content.as_bytes())
         .await
         .map_err(|e| format!("保存失败: {e}"))?;
 
-    if let Ok(mut w) = state.watcher.lock() {
-        if let Some(watcher) = w.as_mut() {
-            watcher.watch_file(Some(&target));
+    let still_current = state.current.lock().ok().is_some_and(|cur| match &*cur {
+        DocSource::File(p) => normalize_path(p) == normalize_path(&target),
+        DocSource::Virtual { .. } => false,
+    });
+    if still_current {
+        if let Ok(mut w) = state.watcher.lock() {
+            if let Some(watcher) = w.as_mut() {
+                watcher.watch_file(Some(&target));
+            }
         }
     }
 
-    let mtime = file_mtime(&target);
+    let mtime = async_file_mtime(&target).await;
     let rendered = tokio::task::spawn_blocking(move || render_markdown(&content))
         .await
         .map_err(|e| format!("渲染失败: {e}"))?;
@@ -985,8 +1069,27 @@ fn normalize_path(path: &Path) -> PathBuf {
     out
 }
 
+fn resolve_write_target(path: &Path) -> PathBuf {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            if let Ok(real) = std::fs::canonicalize(path) {
+                return real;
+            }
+            if let Ok(link) = std::fs::read_link(path) {
+                return if link.is_absolute() {
+                    normalize_path(&link)
+                } else {
+                    normalize_path(&path.parent().unwrap_or_else(|| Path::new(".")).join(link))
+                };
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
 async fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+    let real_target = resolve_write_target(path);
+    if let Some(parent) = real_target.parent() {
         if !parent.exists() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -996,15 +1099,18 @@ async fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp_name = format!(".submarine.{}.{nanos}.tmp", std::process::id());
-    let tmp_path = path
+    let tmp_path = real_target
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join(tmp_name);
 
-    tokio::fs::write(&tmp_path, bytes).await?;
-    if let Err(err) = tokio::fs::rename(&tmp_path, path).await {
+    if let Err(err) = tokio::fs::write(&tmp_path, bytes).await {
         let _ = tokio::fs::remove_file(&tmp_path).await;
-        tokio::fs::write(path, bytes).await.map_err(|_| err)?;
+        return Err(err);
+    }
+    if let Err(err) = tokio::fs::rename(&tmp_path, &real_target).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        tokio::fs::write(&real_target, bytes).await.map_err(|_| err)?;
     }
     Ok(())
 }
@@ -1106,13 +1212,14 @@ fn find_first_markdown(dir: &Path) -> Option<PathBuf> {
     nested.into_iter().next().map(|entry| PathBuf::from(entry.path))
 }
 
-fn initial_source_from_args() -> (DocSource, PathBuf, String, Option<String>) {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+fn parse_cli_args<I: IntoIterator<Item = String>>(
+    args: I,
+) -> (Option<String>, String, Option<String>) {
     let mut target: Option<String> = None;
     let mut initial_mode = "preview".to_string();
     let mut initial_theme: Option<String> = None;
 
-    let mut it = std::env::args().skip(1);
+    let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         if arg.starts_with("-psn_") {
             continue;
@@ -1131,6 +1238,12 @@ fn initial_source_from_args() -> (DocSource, PathBuf, String, Option<String>) {
             _ => {}
         }
     }
+    (target, initial_mode, initial_theme)
+}
+
+fn initial_source_from_args() -> (DocSource, PathBuf, String, Option<String>) {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (target, initial_mode, initial_theme) = parse_cli_args(std::env::args().skip(1));
 
     if let Some(raw_target) = target {
         let abs = resolve_doc_path(&cwd, &raw_target);
@@ -1282,14 +1395,46 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry
 pub fn run() {
     let (initial_source, root_dir, initial_mode, initial_theme) = initial_source_from_args();
     let platform = std::env::consts::OS.to_string();
-    let self_write = Arc::new(Mutex::new(None));
+    let self_write: SelfWriteRing = Arc::new(Mutex::new(VecDeque::new()));
+    let mut initial_opened = HashSet::new();
+    if let DocSource::File(ref p) = initial_source {
+        initial_opened.insert(normalize_path(p));
+    }
 
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+        let (target_arg, _, _) = parse_cli_args(args.into_iter().skip(1));
+        if let Some(raw_target) = target_arg {
+            let base = if cwd.is_empty() {
+                PathBuf::from(".")
+            } else {
+                PathBuf::from(&cwd)
+            };
+            let resolved = resolve_doc_path(&base, &raw_target);
+            let final_path = if resolved.is_dir() {
+                find_first_markdown(&resolved).unwrap_or(resolved)
+            } else {
+                resolved
+            };
+            let _ = app.emit("open_doc", final_path.to_string_lossy().into_owned());
+        }
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    }));
+
+    let app = builder
         .manage(DesktopState {
             root_dir: Mutex::new(root_dir),
             current: Mutex::new(initial_source),
+            opened_files: Mutex::new(initial_opened),
             watcher: Mutex::new(None),
             self_write,
+            save_lock: tokio::sync::Mutex::new(()),
+            frontend_ready: AtomicBool::new(false),
             config: AppConfig {
                 initial_mode,
                 initial_theme,
@@ -1413,6 +1558,7 @@ pub fn run() {
         .expect("failed to build Submarine app");
 
     app.run(|app_handle, event| {
+        let _ = (&app_handle, &event);
         #[cfg(target_os = "macos")]
         if let RunEvent::Opened { urls } = event {
             if let Some(url) = urls.into_iter().next() {
@@ -1422,19 +1568,25 @@ pub fn run() {
                     } else {
                         path
                     };
-                    // Update shared state immediately so cold-start `read_doc(None)` also opens it.
+                    // Only mutate shared state directly on cold start (before frontend calls read_doc);
+                    // when already running, emit `open_doc` so the frontend flushes unsaved edits first.
                     if let Some(state) = app_handle.try_state::<DesktopState>() {
-                        if let Some(parent) = final_path.parent() {
-                            if let Ok(mut root) = state.root_dir.lock() {
-                                *root = parent.to_path_buf();
+                        if !state.frontend_ready.load(Ordering::Acquire) {
+                            if let Some(parent) = final_path.parent() {
+                                if let Ok(mut root) = state.root_dir.lock() {
+                                    *root = parent.to_path_buf();
+                                }
                             }
-                        }
-                        if let Ok(mut cur) = state.current.lock() {
-                            *cur = DocSource::File(final_path.clone());
-                        }
-                        if let Ok(mut w) = state.watcher.lock() {
-                            if let Some(watcher) = w.as_mut() {
-                                watcher.watch_file(Some(&final_path));
+                            if let Ok(mut cur) = state.current.lock() {
+                                *cur = DocSource::File(final_path.clone());
+                            }
+                            if let Ok(mut opened) = state.opened_files.lock() {
+                                opened.insert(normalize_path(&final_path));
+                            }
+                            if let Ok(mut w) = state.watcher.lock() {
+                                if let Some(watcher) = w.as_mut() {
+                                    watcher.watch_file(Some(&final_path));
+                                }
                             }
                         }
                     }
@@ -1517,5 +1669,24 @@ mod tests {
         assert!(hits[0].after.contains(" 声呐"));
         assert_eq!(hits[1].line, 4);
         assert_eq!(hits[1].matched, "submarine");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn atomic_write_preserves_symlink_and_updates_target() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("sub-symlink-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.md");
+        let link = dir.join("link.md");
+        std::fs::write(&real, "old").unwrap();
+        symlink(&real, &link).unwrap();
+
+        atomic_write(&link, b"updated").await.unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "updated");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "updated");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

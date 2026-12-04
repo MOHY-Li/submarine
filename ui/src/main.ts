@@ -176,6 +176,7 @@ let lastRenderedRaw = '';
 let lastWindowTitle = '';
 let loadSeq = 0;
 let renderSeq = 0;
+let modeSeq = 0;
 let activeSavePromise: Promise<boolean> | null = null;
 let findTimer: number | null = null;
 let lastFindQuery = '';
@@ -575,9 +576,11 @@ async function strikeLine(line: number, targetMode: 'split' | 'edit' = 'split'):
 }
 
 async function setMode(next: ViewMode, announce = true): Promise<void> {
+  const seq = ++modeSeq;
   const changed = next !== state.mode;
   if (next === 'preview' && state.dirty && !state.readonly) {
     await flushAutoSave(true);
+    if (seq !== modeSeq) return;
   }
   if (next !== 'preview' && state.readonly && changed) {
     showToast('当前为只读文档，按 ⌘O 或拖入本地 .md 即可编辑自动落盘');
@@ -590,6 +593,7 @@ async function setMode(next: ViewMode, announce = true): Promise<void> {
     finder.clear();
     elFindBar.hidden = true;
     const ed = await ensureEditor();
+    if (seq !== modeSeq) return;
     ed.setContent(state.raw);
     ed.setReadonly(state.readonly);
     ed.setVimEnabled(state.vimEnabled);
@@ -597,12 +601,12 @@ async function setMode(next: ViewMode, announce = true): Promise<void> {
   } else {
     clearCursorTrack();
     if (state.raw !== lastRenderedRaw) {
-      const seq = ++renderSeq;
+      const rSeq = ++renderSeq;
       const expectedPath = state.path;
       const snapshot = state.raw;
       try {
         const rendered = await bridge.renderPreview(snapshot);
-        if (seq === renderSeq && state.path === expectedPath) {
+        if (seq === modeSeq && rSeq === renderSeq && state.path === expectedPath) {
           lastRenderedRaw = snapshot;
           applyRendered(rendered);
         }
@@ -611,6 +615,7 @@ async function setMode(next: ViewMode, announce = true): Promise<void> {
       }
     }
   }
+  if (seq !== modeSeq) return;
   updateTopbarChrome();
   if (announce && changed) {
     pulseModeDock();
@@ -2400,14 +2405,19 @@ function bindEvents(): void {
     if (copyBtn) {
       const block = copyBtn.closest('.code-block');
       const code = block?.querySelector('pre')?.textContent ?? '';
-      void navigator.clipboard.writeText(code).then(() => {
-        copyBtn.textContent = '已复制';
-        copyBtn.dataset.copied = 'true';
-        window.setTimeout(() => {
-          copyBtn.textContent = 'Copy';
-          delete copyBtn.dataset.copied;
-        }, 1600);
-      });
+      void navigator.clipboard
+        .writeText(code)
+        .then(() => {
+          copyBtn.textContent = '已复制';
+          copyBtn.dataset.copied = 'true';
+          window.setTimeout(() => {
+            copyBtn.textContent = 'Copy';
+            delete copyBtn.dataset.copied;
+          }, 1600);
+        })
+        .catch(() => {
+          showToast('复制失败，请检查剪贴板权限', 2000);
+        });
       return;
     }
 
@@ -2838,6 +2848,21 @@ function bindEvents(): void {
     },
     true,
   );
+
+  window.addEventListener('blur', () => {
+    persistCurrentDepth();
+    if (state.dirty && !state.readonly) {
+      void flushAutoSave(true);
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) return;
+    persistCurrentDepth();
+    if (state.dirty && !state.readonly) {
+      void flushAutoSave(true);
+    }
+  });
 
   window.addEventListener('beforeunload', (e) => {
     persistCurrentDepth();

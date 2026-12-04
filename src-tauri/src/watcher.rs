@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -7,6 +8,11 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 
 use crate::render::{RenderedDoc, fnv1a64_hex, render_markdown};
+
+const MAX_SELF_WRITE_RECORDS: usize = 8;
+const SELF_WRITE_TTL: Duration = Duration::from_millis(2500);
+
+pub type SelfWriteRing = Arc<Mutex<VecDeque<SelfWriteRecord>>>;
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,18 +30,44 @@ pub struct SelfWriteRecord {
     pub at: Instant,
 }
 
+pub fn record_self_write(ring: &SelfWriteRing, path: PathBuf, hash: String) {
+    if let Ok(mut guard) = ring.lock() {
+        let now = Instant::now();
+        while guard
+            .front()
+            .is_some_and(|rec| now.duration_since(rec.at) >= SELF_WRITE_TTL)
+        {
+            guard.pop_front();
+        }
+        guard.push_back(SelfWriteRecord {
+            path,
+            hash,
+            at: now,
+        });
+        while guard.len() > MAX_SELF_WRITE_RECORDS {
+            guard.pop_front();
+        }
+    }
+}
+
+pub fn is_recent_self_write(ring: &SelfWriteRing, path: &Path, hash: &str) -> bool {
+    let Ok(mut guard) = ring.lock() else {
+        return false;
+    };
+    let now = Instant::now();
+    guard.retain(|rec| now.duration_since(rec.at) < SELF_WRITE_TTL);
+    guard.iter().any(|rec| rec.path == path && rec.hash == hash)
+}
+
 pub struct DocWatcher {
     _watcher: RecommendedWatcher,
     watched_dir: Mutex<Option<PathBuf>>,
-    target_file: Arc<Mutex<Option<PathBuf>>>,
+    target_file: Arc<Mutex<Option<(PathBuf, PathBuf)>>>,
 }
 
 impl DocWatcher {
-    pub fn new(
-        app: AppHandle,
-        self_write: Arc<Mutex<Option<SelfWriteRecord>>>,
-    ) -> notify::Result<Self> {
-        let target_file: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    pub fn new(app: AppHandle, self_write: SelfWriteRing) -> notify::Result<Self> {
+        let target_file: Arc<Mutex<Option<(PathBuf, PathBuf)>>> = Arc::new(Mutex::new(None));
         let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<PathBuf>();
 
         let target_for_cb = Arc::clone(&target_file);
@@ -48,14 +80,20 @@ impl DocWatcher {
                 return;
             }
             let current = target_for_cb.lock().ok().and_then(|g| g.clone());
-            let Some(target) = current else { return };
-            let target_name = target.file_name();
+            let Some((logical_target, real_target)) = current else {
+                return;
+            };
+            let logical_name = logical_target.file_name();
+            let real_name = real_target.file_name();
 
             let matched = event.paths.iter().any(|p| {
-                p == &target || (target_name.is_some() && p.file_name() == target_name)
+                p == &logical_target
+                    || p == &real_target
+                    || (logical_name.is_some() && p.file_name() == logical_name)
+                    || (real_name.is_some() && p.file_name() == real_name)
             });
             if matched {
-                let _ = raw_tx.send(target);
+                let _ = raw_tx.send(logical_target);
             }
         })?;
 
@@ -78,21 +116,11 @@ impl DocWatcher {
                     continue;
                 };
                 let hash = fnv1a64_hex(raw.as_bytes());
-
-                let is_self = self_write
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .is_some_and(|rec| {
-                        rec.path == pending_path
-                            && rec.hash == hash
-                            && rec.at.elapsed() < Duration::from_millis(1800)
-                    });
-                if is_self {
+                if is_recent_self_write(&self_write, &pending_path, &hash) {
                     continue;
                 }
 
-                let mtime = file_mtime(&pending_path);
+                let mtime = async_file_mtime(&pending_path).await;
                 let raw_clone = raw.clone();
                 let Ok(rendered) =
                     tokio::task::spawn_blocking(move || render_markdown(&raw_clone)).await
@@ -119,10 +147,17 @@ impl DocWatcher {
     }
 
     pub fn watch_file(&mut self, file: Option<&Path>) {
+        let resolved = file.map(|p| {
+            let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            (p.to_path_buf(), real)
+        });
         if let Ok(mut guard) = self.target_file.lock() {
-            *guard = file.map(Path::to_path_buf);
+            *guard = resolved.clone();
         }
-        let next_dir = file.and_then(|p| p.parent()).map(Path::to_path_buf);
+        let next_dir = resolved
+            .as_ref()
+            .and_then(|(_, real)| real.parent())
+            .map(Path::to_path_buf);
         let Ok(mut current_dir) = self.watched_dir.lock() else {
             return;
         };
@@ -140,11 +175,30 @@ impl DocWatcher {
     }
 }
 
-pub fn file_mtime(path: &Path) -> u64 {
-    std::fs::metadata(path)
+pub async fn async_file_mtime(path: &Path) -> u64 {
+    tokio::fs::metadata(path)
+        .await
         .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_self_writes_suppress_multiple_rapid_saves() {
+        let ring: SelfWriteRing = Arc::new(Mutex::new(VecDeque::new()));
+        let p = PathBuf::from("/tmp/doc.md");
+        record_self_write(&ring, p.clone(), "hash1".to_string());
+        record_self_write(&ring, p.clone(), "hash2".to_string());
+
+        assert!(is_recent_self_write(&ring, &p, "hash1"));
+        assert!(is_recent_self_write(&ring, &p, "hash2"));
+        assert!(!is_recent_self_write(&ring, &p, "external_hash3"));
+        assert!(!is_recent_self_write(&ring, Path::new("/tmp/other.md"), "hash1"));
+    }
 }

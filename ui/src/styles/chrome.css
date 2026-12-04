@@ -939,17 +939,34 @@ body.is-spotlight #editor-host .cm-activeLine {
 
 #pane-files {
   margin-top: auto;
-  flex: 0 0 min(260px, 42%);
-  min-height: 120px;
+  flex-direction: column-reverse;
+  flex: 0 0 276px;
+  max-height: 44%;
+  min-height: 37px;
+  border-top: 1px solid var(--border);
+  transition: flex-basis 0.2s var(--ease-out);
 }
 
 #pane-files.is-collapsed {
-  flex: 0 0 auto;
-  min-height: 0;
+  flex: 0 0 37px;
+  min-height: 37px;
 }
 
-.sidebar-section.is-collapsed .sidebar-list {
-  display: none;
+#pane-files #file-list {
+  flex: 1 1 0%;
+  min-height: 0;
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 0.15s ease, visibility 0.15s ease;
+}
+
+#pane-files.is-collapsed #file-list {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  padding-top: 0;
+  padding-bottom: 0;
+  overflow: hidden;
 }
 
 .sidebar-section-header {
@@ -963,15 +980,16 @@ body.is-spotlight #editor-host .cm-activeLine {
   cursor: pointer;
   user-select: none;
   flex-shrink: 0;
-  transition: background-color 0.12s ease;
+  transition: background-color 0.12s ease, border-color 0.16s ease;
 }
 
 #pane-files .sidebar-section-header {
-  border-top: 1px solid var(--border);
+  border-top: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  border-bottom: 0;
 }
 
 #pane-files.is-collapsed .sidebar-section-header {
-  border-bottom-color: transparent;
+  border-top-color: transparent;
 }
 
 .sidebar-section-header:hover {
@@ -993,6 +1011,10 @@ body.is-spotlight #editor-host .cm-activeLine {
 
 .sidebar-section.is-collapsed .section-chevron {
   transform: rotate(-90deg);
+}
+
+#pane-files.is-collapsed .section-chevron {
+  transform: rotate(180deg);
 }
 
 .pane-resizer {

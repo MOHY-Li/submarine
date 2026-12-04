@@ -13,6 +13,7 @@ let mermaidInitializedKind: ThemeKind | null = null;
 let mermaidCounter = 0;
 
 const loadedLangs = new Set<string>();
+const langLoadPromises = new Map<string, Promise<void>>();
 const MAX_CACHE_ENTRIES = 500;
 const cache = new Map<string, string>();
 
@@ -246,8 +247,19 @@ export class EnhancementScheduler {
     try {
       const highlighter = await loadHighlighter();
       if (!loadedLangs.has(lang)) {
-        await highlighter.loadLanguage(loader());
-        loadedLangs.add(lang);
+        let loading = langLoadPromises.get(lang);
+        if (!loading) {
+          loading = highlighter
+            .loadLanguage(loader())
+            .then(() => {
+              loadedLangs.add(lang);
+            })
+            .finally(() => {
+              langLoadPromises.delete(lang);
+            });
+          langLoadPromises.set(lang, loading);
+        }
+        await loading;
       }
       const highlighted = highlighter.codeToHtml(codeText, { lang, theme });
       setCache(cacheKey, highlighted);

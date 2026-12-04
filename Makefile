@@ -16,6 +16,9 @@ install: app
 		rm -rf /Applications/Submarine.app; \
 		ditto src-tauri/target/release/bundle/macos/Submarine.app /Applications/Submarine.app; \
 		codesign -v --deep --strict /Applications/Submarine.app; \
+		/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$$(pwd)/src-tauri/target/release/bundle/macos/Submarine.app" 2>/dev/null || true; \
+		rm -rf src-tauri/target/release/bundle/macos/Submarine.app; \
+		/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/Submarine.app 2>/dev/null || true; \
 		mkdir -p "$$HOME/.local/bin"; \
 		install -m 755 scripts/sub "$$HOME/.local/bin/sub"; \
 		echo "Installed /Applications/Submarine.app and $$HOME/.local/bin/sub"; \
