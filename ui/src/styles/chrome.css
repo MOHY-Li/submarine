@@ -940,27 +940,34 @@ body.is-spotlight #editor-host .cm-activeLine {
 #pane-files {
   margin-top: auto;
   flex-direction: column-reverse;
-  flex: 0 0 276px;
+  flex: 0 1 auto;
   max-height: 44%;
   min-height: 37px;
   border-top: 1px solid var(--border);
-  transition: flex-basis 0.2s var(--ease-out);
 }
 
 #pane-files.is-collapsed {
   flex: 0 0 37px;
+  max-height: 37px;
   min-height: 37px;
 }
 
 #pane-files #file-list {
-  flex: 1 1 0%;
+  flex: 0 1 auto;
   min-height: 0;
+  padding: 8px 8px 6px;
   opacity: 1;
   visibility: visible;
   transition: opacity 0.15s ease, visibility 0.15s ease;
 }
 
+#pane-files #file-list > :first-child {
+  margin-top: auto;
+}
+
 #pane-files.is-collapsed #file-list {
+  flex: 0 0 0;
+  height: 0;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
@@ -1197,12 +1204,16 @@ body.is-spotlight #editor-host .cm-activeLine {
   font-weight: 580;
 }
 
-/* 侧栏文件库：文件夹分组、折叠箭头与悬停移除 */
+/* 侧栏文件库：文件夹固定在下方并向上展开、折叠箭头与悬停移除 */
 .lib-group {
   display: flex;
-  flex-direction: column;
+  flex-direction: column-reverse;
   gap: 1px;
-  margin-bottom: 4px;
+  margin-top: 4px;
+}
+
+.lib-group:first-child {
+  margin-top: auto;
 }
 
 .lib-folder-header {
@@ -1230,7 +1241,7 @@ body.is-spotlight #editor-host .cm-activeLine {
 }
 
 .lib-group.is-collapsed .lib-chevron {
-  transform: rotate(-90deg);
+  transform: rotate(180deg);
 }
 
 .lib-folder-icon {

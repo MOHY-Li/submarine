@@ -698,12 +698,16 @@ function toggleLibraryFolder(path: string): void {
   folder.collapsed = !folder.collapsed;
   savePrefs(state);
   renderFileSidebar();
+  if (!folder.collapsed) {
+    elFileList.scrollTop = elFileList.scrollHeight;
+  }
   if (!folder.collapsed && !folderDocsCache.has(path)) {
     void bridge
       .listDocs(path)
       .then((docs) => {
         folderDocsCache.set(path, docs);
         renderFileSidebar();
+        elFileList.scrollTop = elFileList.scrollHeight;
       })
       .catch(() => {
         folderDocsCache.set(path, []);
@@ -1198,7 +1202,10 @@ function toggleSidebar(force?: boolean): void {
   applyPanelState();
   if (state.sidebarOpen && state.filesSectionOpen) {
     renderFileSidebar();
-    void refreshDocList(false);
+    elFileList.scrollTop = elFileList.scrollHeight;
+    void refreshDocList(false).then(() => {
+      elFileList.scrollTop = elFileList.scrollHeight;
+    });
   }
 }
 
@@ -1213,7 +1220,10 @@ function toggleFilesSection(force?: boolean): void {
   applyPanelState();
   if (state.sidebarOpen && state.filesSectionOpen) {
     renderFileSidebar();
-    void refreshDocList(false);
+    elFileList.scrollTop = elFileList.scrollHeight;
+    void refreshDocList(false).then(() => {
+      elFileList.scrollTop = elFileList.scrollHeight;
+    });
   }
 }
 

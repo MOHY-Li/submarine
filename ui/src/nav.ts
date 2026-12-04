@@ -312,6 +312,48 @@ export function renderLibraryList(
 
   const frag = document.createDocumentFragment();
 
+  if (showCurrentDir) {
+    if (hasLibrary) {
+      const label = document.createElement('div');
+      label.className = 'lib-section-label';
+      label.textContent = data.currentDirName ? `当前目录 · ${data.currentDirName}` : '当前目录';
+      frag.appendChild(label);
+    }
+    for (const doc of data.currentDirDocs) {
+      const slash = doc.relPath.lastIndexOf('/');
+      frag.appendChild(
+        createFileRow({
+          name: doc.name,
+          sub: slash > 0 ? doc.relPath.slice(0, slash) : undefined,
+          title: doc.relPath,
+          active: doc.path === currentPath,
+          onOpen: () => handlers.onOpen(doc.path),
+        }),
+      );
+    }
+  }
+
+  if (data.files.length > 0) {
+    if (data.folders.length > 0 || showCurrentDir) {
+      const label = document.createElement('div');
+      label.className = 'lib-section-label';
+      label.textContent = '已添加文件';
+      frag.appendChild(label);
+    }
+    for (const file of data.files) {
+      frag.appendChild(
+        createFileRow({
+          name: file.name,
+          sub: parentDirLabel(file.path) || undefined,
+          title: file.path,
+          active: file.path === currentPath,
+          onOpen: () => handlers.onOpen(file.path),
+          onRemove: () => handlers.onRemoveItem(file.path),
+        }),
+      );
+    }
+  }
+
   for (const group of data.folders) {
     const wrap = document.createElement('div');
     wrap.className = `lib-group${group.item.collapsed ? ' is-collapsed' : ''}`;
@@ -377,48 +419,6 @@ export function renderLibraryList(
     }
     wrap.appendChild(children);
     frag.appendChild(wrap);
-  }
-
-  if (data.files.length > 0) {
-    if (data.folders.length > 0) {
-      const label = document.createElement('div');
-      label.className = 'lib-section-label';
-      label.textContent = '已添加文件';
-      frag.appendChild(label);
-    }
-    for (const file of data.files) {
-      frag.appendChild(
-        createFileRow({
-          name: file.name,
-          sub: parentDirLabel(file.path) || undefined,
-          title: file.path,
-          active: file.path === currentPath,
-          onOpen: () => handlers.onOpen(file.path),
-          onRemove: () => handlers.onRemoveItem(file.path),
-        }),
-      );
-    }
-  }
-
-  if (showCurrentDir) {
-    if (hasLibrary) {
-      const label = document.createElement('div');
-      label.className = 'lib-section-label';
-      label.textContent = data.currentDirName ? `当前目录 · ${data.currentDirName}` : '当前目录';
-      frag.appendChild(label);
-    }
-    for (const doc of data.currentDirDocs) {
-      const slash = doc.relPath.lastIndexOf('/');
-      frag.appendChild(
-        createFileRow({
-          name: doc.name,
-          sub: slash > 0 ? doc.relPath.slice(0, slash) : undefined,
-          title: doc.relPath,
-          active: doc.path === currentPath,
-          onOpen: () => handlers.onOpen(doc.path),
-        }),
-      );
-    }
   }
 
   listEl.appendChild(frag);
