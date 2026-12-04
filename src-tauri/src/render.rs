@@ -256,6 +256,13 @@ fn transform_node<'a>(
                 }
                 continue;
             }
+            NodeValue::Link(ref link) => {
+                if is_unsafe_link_url(&link.url) {
+                    if let NodeValue::Link(ref mut mut_link) = child.data.borrow_mut().value {
+                        mut_link.url.clear();
+                    }
+                }
+            }
             NodeValue::Image(ref img) => {
                 let rewritten = rewrite_asset_url(&img.url);
                 let alt = collect_plain_text(child);
@@ -812,6 +819,17 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+fn is_unsafe_link_url(url: &str) -> bool {
+    let compact: String = url
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    compact.starts_with("javascript:")
+        || compact.starts_with("vbscript:")
+        || compact.starts_with("data:text/html")
+}
+
 fn is_safe_html(html: &str) -> bool {
     let lower = html.to_ascii_lowercase();
     let forbidden = [
@@ -912,18 +930,33 @@ fn escape_attr(s: &str) -> String {
 }
 
 fn compute_stats(raw: &str) -> DocStats {
-    let lines = if raw.is_empty() {
-        0
-    } else {
-        raw.lines().count()
-    };
-    let chars = raw.chars().filter(|c| !c.is_whitespace()).count();
+    if raw.is_empty() {
+        return DocStats {
+            words: 0,
+            chars: 0,
+            lines: 0,
+            reading_minutes: 0,
+        };
+    }
 
+    let mut lines = 1usize;
+    let mut chars = 0usize;
     let mut cjk = 0usize;
     let mut latin_words = 0usize;
     let mut in_word = false;
+    let mut ended_with_newline = false;
 
     for ch in raw.chars() {
+        if ch == '\n' {
+            lines += 1;
+            ended_with_newline = true;
+            in_word = false;
+            continue;
+        }
+        ended_with_newline = false;
+        if !ch.is_whitespace() {
+            chars += 1;
+        }
         if is_cjk(ch) {
             cjk += 1;
             in_word = false;
@@ -935,6 +968,9 @@ fn compute_stats(raw: &str) -> DocStats {
         } else {
             in_word = false;
         }
+    }
+    if ended_with_newline {
+        lines -= 1;
     }
 
     let words = cjk + latin_words;
@@ -988,11 +1024,23 @@ mod tests {
 
     #[test]
     fn neutralizes_script_and_event_handlers() {
-        let md = "<script>alert(1)</script>\n\n<img src=\"x\" onerror=\"alert(2)\">\n\n<details><summary>Safe</summary>ok</details>\n";
+        let md = "<script>alert(1)</script>\n\n<img src=\"x\" onerror=\"alert(2)\">\n\n[bad](  JaVaScRiPt:alert(3))\n\n[good](https://example.com)\n\n<details><summary>Safe</summary>ok</details>\n";
         let doc = render_markdown(md);
         assert!(!doc.html.contains("<script>"));
         assert!(!doc.html.contains("<img src=\"x\""));
+        assert!(!doc.html.to_ascii_lowercase().contains("javascript:"));
+        assert!(doc.html.contains("https://example.com"));
         assert!(doc.html.contains("<details><summary>Safe</summary>ok</details>"));
+    }
+
+    #[test]
+    fn single_pass_compute_stats_matches_line_and_word_counts() {
+        assert_eq!(compute_stats("").lines, 0);
+        assert_eq!(compute_stats("\n").lines, 1);
+        let s = compute_stats("潜水艇 hello_world\r\nsecond line\n");
+        assert_eq!(s.lines, 2);
+        assert_eq!(s.words, 6); // 3 CJK + hello_world + second + line
+        assert_eq!(s.reading_minutes, 1);
     }
 
     #[test]

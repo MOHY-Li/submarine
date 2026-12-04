@@ -119,6 +119,7 @@ export class SubmarineEditor {
   private lineNumbersCompartment = new Compartment();
   private suppressChange = false;
   private callbacks: EditorCallbacks;
+  private options: { vimEnabled: boolean; readonly: boolean; lineNumbers: boolean };
   private attachedCm = new WeakSet<object>();
 
   constructor(
@@ -128,9 +129,19 @@ export class SubmarineEditor {
     callbacks: EditorCallbacks,
   ) {
     this.callbacks = callbacks;
+    this.options = { ...options };
     exCallbacks = callbacks;
     ensureVimExCommands();
 
+    const state = this.buildState(initialDoc);
+    this.view = new EditorView({ state, parent });
+    if (this.options.vimEnabled) {
+      this.attachVimListener();
+    }
+  }
+
+  private buildState(doc: string): EditorState {
+    const callbacks = this.callbacks;
     const markdownWritingKeymap = keymap.of([
       {
         key: 'Mod-s',
@@ -148,13 +159,13 @@ export class SubmarineEditor {
       { key: 'Alt-ArrowDown', run: moveLineDown },
     ]);
 
-    const state = EditorState.create({
-      doc: initialDoc,
+    return EditorState.create({
+      doc,
       extensions: [
-        this.vimCompartment.of(options.vimEnabled ? vim() : []),
-        this.readOnlyCompartment.of(EditorState.readOnly.of(options.readonly)),
+        this.vimCompartment.of(this.options.vimEnabled ? vim() : []),
+        this.readOnlyCompartment.of(EditorState.readOnly.of(this.options.readonly)),
         this.lineNumbersCompartment.of(
-          options.lineNumbers ? [lineNumbers(), highlightActiveLineGutter()] : [],
+          this.options.lineNumbers ? [lineNumbers(), highlightActiveLineGutter()] : [],
         ),
         highlightActiveLine(),
         drawSelection(),
@@ -196,14 +207,10 @@ export class SubmarineEditor {
         }),
       ],
     });
-
-    this.view = new EditorView({ state, parent });
-    if (options.vimEnabled) {
-      this.attachVimListener();
-    }
   }
 
   setVimEnabled(enabled: boolean): void {
+    this.options.vimEnabled = enabled;
     this.view.dispatch({
       effects: this.vimCompartment.reconfigure(enabled ? vim() : []),
     });
@@ -214,12 +221,14 @@ export class SubmarineEditor {
   }
 
   setReadonly(readonly: boolean): void {
+    this.options.readonly = readonly;
     this.view.dispatch({
       effects: this.readOnlyCompartment.reconfigure(EditorState.readOnly.of(readonly)),
     });
   }
 
   setLineNumbers(enabled: boolean): void {
+    this.options.lineNumbers = enabled;
     this.view.dispatch({
       effects: this.lineNumbersCompartment.reconfigure(
         enabled ? [lineNumbers(), highlightActiveLineGutter()] : [],
@@ -227,6 +236,22 @@ export class SubmarineEditor {
     });
   }
 
+  /** Replace entire state with fresh undo history when switching to a different document. */
+  resetDocument(nextDoc: string, readonly: boolean): void {
+    this.options.readonly = readonly;
+    this.suppressChange = true;
+    try {
+      this.view.setState(this.buildState(nextDoc));
+      if (this.options.vimEnabled) {
+        this.attachVimListener();
+        this.callbacks.onVimModeChange('NORMAL');
+      }
+    } finally {
+      this.suppressChange = false;
+    }
+  }
+
+  /** Update text in place for the same document (preserves undo history). */
   setContent(nextDoc: string): void {
     const current = this.view.state.doc.toString();
     if (current === nextDoc) return;

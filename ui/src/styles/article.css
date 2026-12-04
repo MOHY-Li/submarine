@@ -301,6 +301,12 @@ body.is-spotlight .article > .is-target-locked {
   accent-color: var(--accent);
   margin-right: 0.45em;
   transform: translateY(1px);
+  cursor: pointer;
+}
+
+.article input[type="checkbox"]:disabled {
+  cursor: default;
+  opacity: 0.72;
 }
 
 /* 普通引用 */

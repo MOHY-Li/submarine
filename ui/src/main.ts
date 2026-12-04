@@ -36,6 +36,7 @@ import {
   savePrefs,
   saveScrollPos,
   themeKindOf,
+  toggleTaskCheckboxOnLine,
   type ContentWidth,
   type DocNavTab,
   type LibraryItem,
@@ -171,6 +172,13 @@ let lastHoveredBlock: HTMLElement | null = null;
 let spotlightLitEl: HTMLElement | null = null;
 let trackedPreviewEl: HTMLElement | null = null;
 let lastRenderedHash = '';
+let lastRenderedRaw = '';
+let lastWindowTitle = '';
+let loadSeq = 0;
+let renderSeq = 0;
+let activeSavePromise: Promise<boolean> | null = null;
+let findTimer: number | null = null;
+let lastFindQuery = '';
 let cachedSystemFonts: string[] | null = null;
 let scrollSaveTimer: number | null = null;
 let sonarTimer: number | null = null;
@@ -319,6 +327,11 @@ function applyRendered(rendered: RenderedDoc, fullReplace = false): void {
   } else {
     patchArticle(elArticle, rendered.html);
   }
+  elArticle
+    .querySelectorAll<HTMLInputElement>('li[data-line] input[type="checkbox"]')
+    .forEach((cb) => {
+      cb.disabled = state.readonly;
+    });
   rebuildDomIndexes();
   renderFooter(rendered);
   enhancer.observeAll(elArticle);
@@ -341,8 +354,11 @@ function applyRendered(rendered: RenderedDoc, fullReplace = false): void {
 function updateTopbarChrome(): void {
   elDocTitle.textContent = state.name;
   const winTitle = `${state.name} — 潜水艇`;
-  document.title = winTitle;
-  void bridge.setWindowTitle(winTitle);
+  if (winTitle !== lastWindowTitle) {
+    lastWindowTitle = winTitle;
+    document.title = winTitle;
+    void bridge.setWindowTitle(winTitle);
+  }
   elReadonlyPill.hidden = !state.readonly;
 
   const inEditor = state.mode !== 'preview';
@@ -418,13 +434,19 @@ async function ensureEditor(): Promise<SubmarineEditor> {
   return editorLoading;
 }
 
-function scheduleLivePreview(): void {
+function scheduleLivePreview(immediate = false): void {
   if (renderTimer) window.clearTimeout(renderTimer);
   const len = state.raw.length;
-  const delay = len > 150_000 ? 320 : len > 40_000 ? 180 : 95;
+  const delay = immediate ? 0 : len > 150_000 ? 320 : len > 40_000 ? 180 : 95;
   renderTimer = window.setTimeout(async () => {
+    renderTimer = null;
+    const seq = ++renderSeq;
+    const expectedPath = state.path;
+    const snapshot = state.raw;
     try {
-      const rendered = await bridge.renderPreview(state.raw);
+      const rendered = await bridge.renderPreview(snapshot);
+      if (seq !== renderSeq || state.path !== expectedPath) return;
+      lastRenderedRaw = snapshot;
       applyRendered(rendered, false);
     } catch {
       // Keep last valid preview.
@@ -446,6 +468,9 @@ async function flushAutoSave(silent: boolean): Promise<boolean> {
     window.clearTimeout(autoSaveTimer);
     autoSaveTimer = null;
   }
+  if (activeSavePromise) {
+    await activeSavePromise;
+  }
   return saveCurrentDoc(silent);
 }
 
@@ -458,34 +483,51 @@ async function saveCurrentDoc(silent: boolean): Promise<boolean> {
     if (!silent) showToast('已落盘', 1200);
     return true;
   }
-  if (state.saving) return true;
+  while (activeSavePromise) {
+    await activeSavePromise;
+  }
+  if (!state.dirty) return true;
 
+  const targetPath = state.path;
   const contentSnapshot = state.raw;
   state.saving = true;
   state.saveError = false;
   updateTopbarChrome();
 
-  try {
-    const res = await bridge.saveDoc(state.path, contentSnapshot);
-    state.savedRaw = contentSnapshot;
-    state.dirty = state.raw !== state.savedRaw;
-    state.saving = false;
-    pendingExternalDoc = null;
-    if (!state.dirty) {
-      applyRendered(res.rendered);
+  const run = (async (): Promise<boolean> => {
+    try {
+      const res = await bridge.saveDoc(targetPath, contentSnapshot);
+      if (state.path !== targetPath) {
+        return true;
+      }
+      state.savedRaw = contentSnapshot;
+      state.dirty = state.raw !== state.savedRaw;
+      state.saving = false;
+      pendingExternalDoc = null;
+      if (!state.dirty) {
+        lastRenderedRaw = contentSnapshot;
+        applyRendered(res.rendered);
+      }
+      updateTopbarChrome();
+      if (!silent) showToast('已落盘', 1400);
+      if (state.dirty) scheduleAutoSave();
+      return true;
+    } catch (err) {
+      if (state.path === targetPath) {
+        state.saving = false;
+        state.saveError = true;
+        updateTopbarChrome();
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(`自动保存失败: ${msg}`, 3400);
+      return false;
+    } finally {
+      activeSavePromise = null;
     }
-    updateTopbarChrome();
-    if (!silent) showToast('已落盘', 1400);
-    if (state.dirty) scheduleAutoSave();
-    return true;
-  } catch (err) {
-    state.saving = false;
-    state.saveError = true;
-    updateTopbarChrome();
-    const msg = err instanceof Error ? err.message : String(err);
-    showToast(`自动保存失败: ${msg}`, 3400);
-    return false;
-  }
+  })();
+
+  activeSavePromise = run;
+  return run;
 }
 
 function clearCursorTrack(): void {
@@ -554,11 +596,19 @@ async function setMode(next: ViewMode, announce = true): Promise<void> {
     ed.focus();
   } else {
     clearCursorTrack();
-    try {
-      const rendered = await bridge.renderPreview(state.raw);
-      applyRendered(rendered);
-    } catch {
-      // Ignore.
+    if (state.raw !== lastRenderedRaw) {
+      const seq = ++renderSeq;
+      const expectedPath = state.path;
+      const snapshot = state.raw;
+      try {
+        const rendered = await bridge.renderPreview(snapshot);
+        if (seq === renderSeq && state.path === expectedPath) {
+          lastRenderedRaw = snapshot;
+          applyRendered(rendered);
+        }
+      } catch {
+        // Ignore.
+      }
     }
   }
   updateTopbarChrome();
@@ -884,6 +934,7 @@ async function loadDocument(
   pushHistory = true,
   restoreScroll = true,
 ): Promise<DocPayload | null> {
+  const prevPath = state.path;
   if (state.path && !state.readonly && (!path || path !== state.path)) {
     persistCurrentDepth();
   }
@@ -891,7 +942,22 @@ async function loadDocument(
     await flushAutoSave(true);
   }
 
+  if (renderTimer) {
+    window.clearTimeout(renderTimer);
+    renderTimer = null;
+  }
+  renderSeq += 1;
+
+  const seq = ++loadSeq;
   const doc: DocPayload = await bridge.readDoc(path);
+  if (seq !== loadSeq) {
+    return null;
+  }
+
+  if (!elFindBar.hidden) {
+    closeFind();
+  }
+
   state.path = doc.path;
   state.name = doc.name;
   state.baseDir = doc.baseDir;
@@ -925,10 +991,15 @@ async function loadDocument(
   }
 
   if (editor) {
-    editor.setContent(doc.raw);
-    editor.setReadonly(doc.readonly);
+    if (doc.path !== prevPath) {
+      editor.resetDocument(doc.raw, doc.readonly);
+    } else {
+      editor.setContent(doc.raw);
+      editor.setReadonly(doc.readonly);
+    }
   }
 
+  lastRenderedRaw = doc.raw;
   applyRendered(doc.rendered, true);
   elPreviewScroll.scrollTop = 0;
   updateProgress();
@@ -1149,6 +1220,11 @@ function openFind(): void {
 }
 
 function closeFind(): void {
+  if (findTimer) {
+    window.clearTimeout(findTimer);
+    findTimer = null;
+  }
+  lastFindQuery = '';
   finder.clear();
   elFindBar.hidden = true;
 }
@@ -1870,6 +1946,7 @@ async function openCommandPalette(): Promise<void> {
               if (!pendingExternalDoc) return;
               state.raw = pendingExternalDoc.raw;
               state.savedRaw = pendingExternalDoc.raw;
+              lastRenderedRaw = state.raw;
               state.dirty = false;
               editor?.setContent(state.raw);
               applyRendered(pendingExternalDoc.rendered);
@@ -2236,10 +2313,17 @@ function bindEvents(): void {
   elBtnAddFile.addEventListener('click', () => void openFilePicker());
   elBtnAddFolder.addEventListener('click', () => void openFolderPicker());
   document.addEventListener('pointerdown', (e) => {
-    if (elAddMenu.hidden) return;
     const target = e.target as Node | null;
-    if (target && !elAddMenu.contains(target) && !elBtnAdd.contains(target)) {
+    if (!elAddMenu.hidden && target && !elAddMenu.contains(target) && !elBtnAdd.contains(target)) {
       setAddMenuOpen(false);
+    }
+    if (
+      !elUpdatePopover.hidden &&
+      target &&
+      !elUpdatePopover.contains(target) &&
+      !elBtnUpdatePill.contains(target)
+    ) {
+      elUpdatePopover.hidden = true;
     }
   });
   elBtnSettings.addEventListener('click', () => openSettings('appearance'));
@@ -2332,32 +2416,71 @@ function bindEvents(): void {
       return;
     }
 
+    if (target instanceof HTMLInputElement && target.type === 'checkbox') {
+      if (state.readonly) {
+        e.preventDefault();
+        showToast('当前为只读文档，打开本地 .md 后可直接勾选待办');
+        return;
+      }
+      const li = target.closest<HTMLElement>('li[data-line]');
+      const line = li ? Number(li.dataset.line) : NaN;
+      const nextRaw = !Number.isNaN(line) ? toggleTaskCheckboxOnLine(state.raw, line) : null;
+      if (!nextRaw) {
+        e.preventDefault();
+        return;
+      }
+      state.raw = nextRaw;
+      state.dirty = state.raw !== state.savedRaw;
+      state.saveError = false;
+      editor?.setContent(nextRaw);
+      updateTopbarChrome();
+      scheduleLivePreview(true);
+      scheduleAutoSave();
+      return;
+    }
+
     const link = target.closest<HTMLAnchorElement>('a[href]');
     if (link) {
-      const href = link.getAttribute('href') ?? '';
+      const href = (link.getAttribute('href') ?? '').trim();
+      if (!href) {
+        e.preventDefault();
+        return;
+      }
       if (href.startsWith('#')) {
         e.preventDefault();
         jumpToHeading(decodeURIComponent(href.slice(1)));
         return;
       }
       if (/^https?:\/\//i.test(href)) {
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
+        e.preventDefault();
+        void bridge.openExternalUrl(href).catch(() => {
+          window.open(href, '_blank', 'noopener,noreferrer');
+        });
         return;
       }
       const [filePart, hashPart] = href.split('#');
       if (/\.(md|markdown|mdx)$/i.test(filePart)) {
         e.preventDefault();
-        void loadDocument(decodeURIComponent(filePart), true).then(() => {
-          if (hashPart) jumpToHeading(decodeURIComponent(hashPart));
-        });
+        void loadDocument(decodeURIComponent(filePart), true)
+          .then((doc) => {
+            if (doc && hashPart) jumpToHeading(decodeURIComponent(hashPart));
+          })
+          .catch(() => {
+            showToast(`未找到文档: ${decodeURIComponent(filePart)}`, 2400);
+          });
+        return;
       }
+      // Prevent Tauri WebView from navigating away on non-Markdown relative links (e.g. ./LICENSE).
+      e.preventDefault();
+      showToast('应用内仅支持跳转 Markdown 文档', 1800);
     }
   });
 
   elArticle.addEventListener('dblclick', (e) => {
     if (state.mode !== 'preview') return;
-    const el = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-line]');
+    const rawTarget = e.target as HTMLElement | null;
+    if (rawTarget?.closest('input, a, button')) return;
+    const el = rawTarget?.closest<HTMLElement>('[data-line]');
     if (!el) return;
     const line = Number(el.dataset.line);
     if (!Number.isNaN(line) && line > 0) {
@@ -2365,11 +2488,27 @@ function bindEvents(): void {
     }
   });
 
-  elFindInput.addEventListener('input', () => finder.search(elFindInput.value));
+  elFindInput.addEventListener('input', () => {
+    if (findTimer) window.clearTimeout(findTimer);
+    findTimer = window.setTimeout(() => {
+      findTimer = null;
+      lastFindQuery = elFindInput.value;
+      finder.search(lastFindQuery);
+    }, 120);
+  });
   elFindInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
-      finder.step(e.shiftKey ? -1 : 1);
+      if (findTimer) {
+        window.clearTimeout(findTimer);
+        findTimer = null;
+      }
+      if (elFindInput.value !== lastFindQuery) {
+        lastFindQuery = elFindInput.value;
+        finder.search(lastFindQuery);
+      } else {
+        finder.step(e.shiftKey ? -1 : 1);
+      }
     } else if (e.key === 'Escape') {
       e.preventDefault();
       closeFind();
@@ -2398,9 +2537,11 @@ function bindEvents(): void {
       elSplitResizer.classList.remove('is-dragging');
       elSplitResizer.removeEventListener('pointermove', onMove);
       elSplitResizer.removeEventListener('pointerup', onUp);
+      elSplitResizer.removeEventListener('pointercancel', onUp);
     };
     elSplitResizer.addEventListener('pointermove', onMove);
     elSplitResizer.addEventListener('pointerup', onUp);
+    elSplitResizer.addEventListener('pointercancel', onUp);
   });
 
   window.addEventListener(
@@ -2599,6 +2740,7 @@ function bindEvents(): void {
       if (e.key === 'Escape' && !isTyping) {
         if (elSonarDialog.open) elSonarDialog.close();
         else if (elSettingsDialog.open) elSettingsDialog.close();
+        else if (!elUpdatePopover.hidden) elUpdatePopover.hidden = true;
         else if (!elFindBar.hidden) closeFind();
         else if (window.innerWidth <= 960 && state.sidebarOpen) toggleSidebar(false);
         return;
@@ -2765,6 +2907,7 @@ async function bootstrap(): Promise<void> {
     }
     state.raw = ev.raw;
     state.savedRaw = ev.raw;
+    lastRenderedRaw = ev.raw;
     editor?.setContent(ev.raw);
     applyRendered(ev.rendered);
     showToast('已同步外部更新', 1400);

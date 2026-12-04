@@ -396,3 +396,29 @@ export function applyVisualPrefs(state: AppState): void {
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
+
+/**
+ * Toggle a GFM tasklist checkbox (`- [ ]` <-> `- [x]`) at a 1-based source line,
+ * preserving the document's original line endings (`\n` or `\r\n`).
+ */
+export function toggleTaskCheckboxOnLine(raw: string, lineNumber: number): string | null {
+  if (!Number.isInteger(lineNumber) || lineNumber < 1) return null;
+  let lineStart = 0;
+  let currentLine = 1;
+  while (currentLine < lineNumber) {
+    const nl = raw.indexOf('\n', lineStart);
+    if (nl === -1) return null;
+    lineStart = nl + 1;
+    currentLine += 1;
+  }
+  const nextNl = raw.indexOf('\n', lineStart);
+  const lineEnd = nextNl === -1 ? raw.length : nextNl;
+  const line = raw.slice(lineStart, lineEnd);
+  const replaced = line.replace(
+    /^(\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\])/,
+    (_m, prefix: string, mark: string, suffix: string) =>
+      `${prefix}${mark === ' ' ? 'x' : ' '}${suffix}`,
+  );
+  if (replaced === line) return null;
+  return raw.slice(0, lineStart) + replaced + raw.slice(lineEnd);
+}

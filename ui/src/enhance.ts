@@ -45,6 +45,10 @@ const LANG_ALIASES: Record<string, string> = {
   kt: 'kotlin',
   rb: 'ruby',
   cs: 'csharp',
+  ps1: 'powershell',
+  pwsh: 'powershell',
+  jsonc: 'json',
+  json5: 'json',
 };
 
 const LANG_LOADERS: Record<string, () => LanguageInput> = {
@@ -56,6 +60,7 @@ const LANG_LOADERS: Record<string, () => LanguageInput> = {
   python: () => import('@shikijs/langs/python'),
   go: () => import('@shikijs/langs/go'),
   bash: () => import('@shikijs/langs/bash'),
+  powershell: () => import('@shikijs/langs/powershell'),
   json: () => import('@shikijs/langs/json'),
   yaml: () => import('@shikijs/langs/yaml'),
   toml: () => import('@shikijs/langs/toml'),
@@ -329,7 +334,7 @@ export class EnhancementScheduler {
         if (mermaidInitializedKind !== kind) {
           mermaid.initialize({
             startOnLoad: false,
-            securityLevel: 'loose',
+            securityLevel: 'antiscript',
             theme: 'base',
             flowchart: { useMaxWidth: true, htmlLabels: true, curve: 'basis' },
             sequence: { useMaxWidth: true },
@@ -369,10 +374,17 @@ export class EnhancementScheduler {
           mermaidInitializedKind = kind;
         }
         const id = `sub-mmd-${++mermaidCounter}`;
-        const { svg } = await mermaid.render(id, src);
-        setCache(cacheKey, svg);
-        if (el.isConnected && el.dataset.hash === hash) {
-          mountSvg(svg);
+        try {
+          const { svg } = await mermaid.render(id, src);
+          setCache(cacheKey, svg);
+          if (el.isConnected && el.dataset.hash === hash) {
+            mountSvg(svg);
+          }
+        } catch (err) {
+          // Mermaid v11 can leave an orphan error container in document.body on parse failure.
+          document.getElementById(`d${id}`)?.remove();
+          document.getElementById(id)?.remove();
+          throw err;
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
