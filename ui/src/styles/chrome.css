@@ -1020,8 +1020,13 @@ body.is-spotlight #editor-host .cm-activeLine {
   transform: rotate(-90deg);
 }
 
+/* 向上展开：收起时 › (-90deg)，展开后逆时针旋 90° 为 ∧ (-180deg) 指向上方列表 */
+#pane-files .section-chevron {
+  transform: rotate(-180deg);
+}
+
 #pane-files.is-collapsed .section-chevron {
-  transform: rotate(180deg);
+  transform: rotate(-90deg);
 }
 
 .pane-resizer {
@@ -1237,11 +1242,12 @@ body.is-spotlight #editor-host .cm-activeLine {
 .lib-chevron {
   flex-shrink: 0;
   color: var(--fg-subtle);
+  transform: rotate(-180deg);
   transition: transform 0.16s var(--ease-out);
 }
 
 .lib-group.is-collapsed .lib-chevron {
-  transform: rotate(180deg);
+  transform: rotate(-90deg);
 }
 
 .lib-folder-icon {
