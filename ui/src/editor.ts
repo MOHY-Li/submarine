@@ -26,6 +26,8 @@ import { Vim, getCM, vim } from '@replit/codemirror-vim';
 export interface EditorCallbacks {
   onChange: (content: string) => void;
   onCursor: (line: number, col: number) => void;
+  onScrollTopLine: (line: number) => void;
+  onPasteImage: (file: File) => void;
   onSave: () => void;
   onQuit: () => void;
   onSaveAndQuit: () => void;
@@ -118,6 +120,8 @@ export class SubmarineEditor {
   private readOnlyCompartment = new Compartment();
   private lineNumbersCompartment = new Compartment();
   private suppressChange = false;
+  private suppressScrollEmit = false;
+  private scrollRaf = 0;
   private callbacks: EditorCallbacks;
   private options: { vimEnabled: boolean; readonly: boolean; lineNumbers: boolean };
   private attachedCm = new WeakSet<object>();
@@ -138,6 +142,26 @@ export class SubmarineEditor {
     if (this.options.vimEnabled) {
       this.attachVimListener();
     }
+    this.view.scrollDOM.addEventListener(
+      'scroll',
+      () => {
+        if (this.suppressScrollEmit) return;
+        if (this.scrollRaf) return;
+        this.scrollRaf = window.requestAnimationFrame(() => {
+          this.scrollRaf = 0;
+          if (this.suppressScrollEmit) return;
+          const scrollTop = this.view.scrollDOM.scrollTop;
+          const block = this.view.lineBlockAtHeight(scrollTop);
+          const lineObj = this.view.state.doc.lineAt(block.from);
+          const frac =
+            block.height > 0
+              ? Math.max(0, Math.min(1, (scrollTop - block.top) / block.height))
+              : 0;
+          this.callbacks.onScrollTopLine(lineObj.number + frac);
+        });
+      },
+      { passive: true },
+    );
   }
 
   private buildState(doc: string): EditorState {
@@ -203,6 +227,21 @@ export class SubmarineEditor {
             if (!this.suppressChange) {
               this.callbacks.onChange(view.state.doc.toString());
             }
+          },
+          paste: (ev) => {
+            const items = ev.clipboardData?.items;
+            if (!items) return false;
+            for (const item of Array.from(items)) {
+              if (item.kind === 'file' && item.type.startsWith('image/')) {
+                const file = item.getAsFile();
+                if (file) {
+                  ev.preventDefault();
+                  this.callbacks.onPasteImage(file);
+                  return true;
+                }
+              }
+            }
+            return false;
           },
         }),
       ],
@@ -281,6 +320,33 @@ export class SubmarineEditor {
       selection: { anchor: line.from },
       effects: EditorView.scrollIntoView(line.from, { y: 'center' }),
     });
+  }
+
+  /** Programmatically scroll the editor viewport to a fractional 1-based line without moving cursor. */
+  scrollTopToLine(floatLine: number): void {
+    const doc = this.view.state.doc;
+    const clamped = Math.max(1, Math.min(doc.lines, floatLine));
+    const lineNo = Math.floor(clamped);
+    const frac = clamped - lineNo;
+    const block = this.view.lineBlockAt(doc.line(lineNo).from);
+    const targetTop = Math.max(0, block.top + frac * block.height);
+    if (Math.abs(this.view.scrollDOM.scrollTop - targetTop) < 1.5) return;
+    this.suppressScrollEmit = true;
+    this.view.scrollDOM.scrollTop = targetTop;
+    window.requestAnimationFrame(() => {
+      this.suppressScrollEmit = false;
+    });
+  }
+
+  insertTextAtCursor(text: string): void {
+    const sel = this.view.state.selection.main;
+    const nextPos = sel.from + text.length;
+    this.view.dispatch({
+      changes: { from: sel.from, to: sel.to, insert: text },
+      selection: { anchor: nextPos },
+      scrollIntoView: true,
+    });
+    this.view.focus();
   }
 
   private attachVimListener(): void {

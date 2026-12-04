@@ -293,14 +293,8 @@ export function renderLibraryList(
 ): void {
   listEl.innerHTML = '';
   const hasLibrary = data.folders.length > 0 || data.files.length > 0;
-  const coveredPaths = new Set<string>();
-  for (const f of data.files) coveredPaths.add(f.path);
-  for (const g of data.folders) {
-    for (const d of g.docs) coveredPaths.add(d.path);
-  }
-
-  const showCurrentDir =
-    data.currentDirDocs.length > 0 && (!hasLibrary || !coveredPaths.has(currentPath));
+  // Only auto-list current document's directory when the user's library is empty.
+  const showCurrentDir = !hasLibrary && data.currentDirDocs.length > 0;
 
   if (!hasLibrary && !showCurrentDir) {
     const empty = document.createElement('div');

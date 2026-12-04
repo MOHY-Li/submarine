@@ -116,6 +116,10 @@ export interface HostBridge {
   searchDocs(query: string, dirs: string[], files: string[]): Promise<SearchHit[]>;
   pickDocFile(): Promise<string | null>;
   pickDocFolder(): Promise<string | null>;
+  createDocFile(): Promise<string | null>;
+  savePastedImage(bytes: Uint8Array, ext: string): Promise<string>;
+  importImageFile(sourcePath: string): Promise<string>;
+  revealInFolder(path: string): Promise<void>;
   inspectPath(path: string): Promise<PathInfo>;
   listSystemFonts(): Promise<string[]>;
   checkUpdate(): Promise<UpdateInfo>;
@@ -163,6 +167,22 @@ export class TauriBridge implements HostBridge {
 
   async pickDocFolder(): Promise<string | null> {
     return invoke<string | null>('pick_doc_folder');
+  }
+
+  async createDocFile(): Promise<string | null> {
+    return invoke<string | null>('create_doc_file');
+  }
+
+  async savePastedImage(bytes: Uint8Array, ext: string): Promise<string> {
+    return invoke<string>('save_pasted_image', { bytes: Array.from(bytes), ext });
+  }
+
+  async importImageFile(sourcePath: string): Promise<string> {
+    return invoke<string>('import_image_file', { sourcePath });
+  }
+
+  async revealInFolder(path: string): Promise<void> {
+    return invoke<void>('reveal_in_folder', { path });
   }
 
   async inspectPath(path: string): Promise<PathInfo> {

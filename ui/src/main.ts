@@ -29,6 +29,8 @@ import {
   THEME_CHOICES,
   applyVisualPrefs,
   createInitialState,
+  interpolateLineFromScroll,
+  interpolateScrollFromLine,
   loadScrollPos,
   normalizeThemeChoice,
   resetPrefsToDefault,
@@ -58,6 +60,7 @@ const elReadonlyPill = $<HTMLElement>('readonly-pill');
 const elBtnSidebar = $<HTMLButtonElement>('btn-sidebar');
 const elBtnAdd = $<HTMLButtonElement>('btn-add');
 const elAddMenu = $<HTMLElement>('add-menu');
+const elBtnNewFile = $<HTMLButtonElement>('btn-new-file');
 const elBtnAddFile = $<HTMLButtonElement>('btn-add-file');
 const elBtnAddFolder = $<HTMLButtonElement>('btn-add-folder');
 const elModeDock = $<HTMLElement>('mode-dock');
@@ -91,7 +94,6 @@ const elSetEdFontSize = $<HTMLInputElement>('set-edfontsize');
 const elSetEdFontSizeVal = $<HTMLElement>('set-edfontsize-val');
 const elSetVim = $<HTMLInputElement>('set-vim');
 const elSetLineNumbers = $<HTMLInputElement>('set-linenumbers');
-const elSetQuietTopbar = $<HTMLInputElement>('set-quiet-topbar');
 const elSetSpotlight = $<HTMLInputElement>('set-spotlight');
 const elSonarDialog = $<HTMLDialogElement>('sonar-dialog');
 const elSonarInput = $<HTMLInputElement>('sonar-input');
@@ -171,6 +173,8 @@ let hoveredStrikeLine: number | null = null;
 let lastHoveredBlock: HTMLElement | null = null;
 let spotlightLitEl: HTMLElement | null = null;
 let trackedPreviewEl: HTMLElement | null = null;
+let syncScrollOwner: 'editor' | 'preview' | null = null;
+let syncScrollLockUntil = 0;
 let lastRenderedHash = '';
 let lastRenderedRaw = '';
 let lastWindowTitle = '';
@@ -415,6 +419,14 @@ async function ensureEditor(): Promise<SubmarineEditor> {
             if (state.mode === 'split') {
               syncPreviewToLine(line);
             }
+          },
+          onScrollTopLine: (floatLine) => {
+            if (state.mode === 'split') {
+              syncPreviewFromEditorScroll(floatLine);
+            }
+          },
+          onPasteImage: (file) => {
+            void handlePasteImage(file);
           },
           onSave: () => void flushAutoSave(false),
           onQuit: () => void setMode('preview', true),
@@ -812,6 +824,75 @@ async function addFolderToLibrary(
   );
 }
 
+async function createNewDoc(): Promise<void> {
+  setAddMenuOpen(false);
+  try {
+    const created = await bridge.createDocFile();
+    if (created) {
+      upsertLibraryItem({ path: created, name: pathBaseName(created), kind: 'file' });
+      await loadDocument(created, true, false);
+      await setMode('split', true);
+      if (state.sidebarOpen && state.filesSectionOpen) {
+        renderFileSidebar();
+      }
+      showToast(`已新建 ${pathBaseName(created)}`, 1800);
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg !== '取消新建') showToast(`新建失败: ${msg}`, 2600);
+  }
+}
+
+function inferImageExt(file: File): string {
+  const mime = (file.type || '').toLowerCase();
+  if (mime === 'image/png') return 'png';
+  if (mime === 'image/jpeg' || mime === 'image/jpg') return 'jpg';
+  if (mime === 'image/gif') return 'gif';
+  if (mime === 'image/webp') return 'webp';
+  if (mime === 'image/svg+xml') return 'svg';
+  if (mime === 'image/avif') return 'avif';
+  const match = /\.([a-z0-9]+)$/i.exec(file.name || '');
+  return match ? match[1].toLowerCase() : 'png';
+}
+
+async function handlePasteImage(file: File): Promise<void> {
+  if (state.readonly) {
+    showToast('当前为只读文档，请先打开或新建本地 .md 后再粘贴图片', 2400);
+    return;
+  }
+  try {
+    const buf = await file.arrayBuffer();
+    const ext = inferImageExt(file);
+    const relPath = await bridge.savePastedImage(new Uint8Array(buf), ext);
+    const ed = await ensureEditor();
+    ed.insertTextAtCursor(`![](${relPath})`);
+    showToast(`已保存并插入 ${relPath}`, 2000);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast(`插入图片失败: ${msg}`, 2800);
+  }
+}
+
+async function handleDroppedImage(imagePath: string): Promise<void> {
+  if (state.readonly) {
+    showToast('请先打开或新建本地 .md 文档后再拖入图片', 2400);
+    return;
+  }
+  try {
+    const relPath = await bridge.importImageFile(imagePath);
+    if (state.mode === 'preview') {
+      await setMode('split', true);
+    }
+    const ed = await ensureEditor();
+    const alt = pathBaseName(imagePath).replace(/\.[^.]+$/, '');
+    ed.insertTextAtCursor(`![${alt}](${relPath})`);
+    showToast(`已插入图片 ${relPath}`, 2000);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast(`插入图片失败: ${msg}`, 2800);
+  }
+}
+
 async function openFilePicker(): Promise<void> {
   setAddMenuOpen(false);
   try {
@@ -854,6 +935,13 @@ async function handleDroppedPaths(paths: string[]): Promise<void> {
     } catch {
       // Fall back to opening file directly.
     }
+  }
+  const imagePaths = paths.filter((p) => /\.(png|jpe?g|gif|webp|svg|avif)$/i.test(p));
+  if (imagePaths.length > 0 && !paths.some((p) => /\.(md|markdown|mdx|txt)$/i.test(p))) {
+    for (const img of imagePaths) {
+      await handleDroppedImage(img);
+    }
+    return;
   }
   const target = paths.find((p) => /\.(md|markdown|mdx|txt)$/i.test(p)) ?? paths[0];
   if (target) {
@@ -1138,6 +1226,45 @@ function jumpToIndexLine(line: number, itemEl?: HTMLElement): void {
   }
 }
 
+function getPreviewLineAnchors(): { line: number; top: number }[] {
+  const out: { line: number; top: number }[] = [];
+  let prevLine = -1;
+  let prevTop = -1;
+  for (const item of cachedLineBlocks) {
+    const top = item.el.offsetTop;
+    if (item.line > prevLine && top >= prevTop) {
+      out.push({ line: item.line, top });
+      prevLine = item.line;
+      prevTop = top;
+    }
+  }
+  return out;
+}
+
+function syncPreviewFromEditorScroll(floatLine: number): void {
+  const now = performance.now();
+  if (syncScrollOwner === 'preview' && now < syncScrollLockUntil) return;
+  const anchors = getPreviewLineAnchors();
+  if (anchors.length === 0) return;
+  const targetTop = Math.max(0, interpolateScrollFromLine(anchors, floatLine) - 24);
+  if (Math.abs(elPreviewScroll.scrollTop - targetTop) < 2) return;
+  syncScrollOwner = 'editor';
+  syncScrollLockUntil = now + 140;
+  elPreviewScroll.scrollTop = targetTop;
+}
+
+function syncEditorFromPreviewScroll(): void {
+  if (state.mode !== 'split' || !editor) return;
+  const now = performance.now();
+  if (syncScrollOwner === 'editor' && now < syncScrollLockUntil) return;
+  const anchors = getPreviewLineAnchors();
+  if (anchors.length === 0) return;
+  syncScrollOwner = 'preview';
+  syncScrollLockUntil = now + 140;
+  const floatLine = interpolateLineFromScroll(anchors, elPreviewScroll.scrollTop + 24);
+  editor.scrollTopToLine(floatLine);
+}
+
 function syncPreviewToLine(line: number): void {
   const best = findBlockForLine(line);
   if (best !== trackedPreviewEl) {
@@ -1146,6 +1273,8 @@ function syncPreviewToLine(line: number): void {
     trackedPreviewEl?.classList.add('is-cursor-track');
   }
   if (best) {
+    syncScrollOwner = 'editor';
+    syncScrollLockUntil = performance.now() + 180;
     const targetTop = Math.max(0, best.offsetTop - elPreviewScroll.clientHeight * 0.3);
     elPreviewScroll.scrollTo({ top: targetTop, behavior: 'auto' });
   }
@@ -1288,13 +1417,16 @@ const BODY_FONT_PRESETS: Array<{ value: string; label: string }> = [
   { value: 'preset:sans', label: '现代无衬线' },
   { value: 'preset:serif', label: '书卷衬线' },
   { value: 'preset:kai', label: '楷体手札' },
-  { value: 'preset:maple', label: 'Maple Mono' },
   { value: 'preset:mono', label: '等宽极客' },
 ];
 
 function currentBodyFontSelectValue(): string {
   if (state.font === 'custom' && state.bodyFontCustom) {
     return state.bodyFontCustom;
+  }
+  if (state.font === 'maple') {
+    if (cachedSystemFonts?.includes('Maple Mono NF CN')) return 'Maple Mono NF CN';
+    return 'preset:mono';
   }
   const preset = state.font === 'custom' ? 'sans' : state.font;
   return `preset:${preset}`;
@@ -1407,9 +1539,7 @@ function syncSettingsControls(): void {
         ? state.width
         : key === 'lineHeight'
           ? String(state.lineHeight)
-          : key === 'autoSaveDelay'
-            ? String(state.autoSaveDelay)
-            : '';
+          : '';
     group.querySelectorAll<HTMLButtonElement>('button').forEach((btn) => {
       btn.classList.toggle('is-active', btn.dataset.val === currentVal);
     });
@@ -1424,7 +1554,6 @@ function syncSettingsControls(): void {
   elSetEdFontSizeVal.textContent = `${state.editorFontSize}px`;
   elSetVim.checked = state.vimEnabled;
   elSetLineNumbers.checked = state.editorLineNumbers;
-  elSetQuietTopbar.checked = state.quietTopbar;
   elSetSpotlight.checked = state.spotlight;
 }
 
@@ -1603,9 +1732,6 @@ function bindSettingsControls(): void {
         } else if (key === 'lineHeight') {
           const n = Number(val);
           if (!Number.isNaN(n)) state.lineHeight = n;
-        } else if (key === 'autoSaveDelay') {
-          const n = Number(val);
-          if (!Number.isNaN(n)) state.autoSaveDelay = n;
         }
         applyVisualPrefs(state);
         syncSettingsControls();
@@ -1673,11 +1799,6 @@ function bindSettingsControls(): void {
     state.editorLineNumbers = elSetLineNumbers.checked;
     savePrefs(state);
     editor?.setLineNumbers(state.editorLineNumbers);
-  });
-
-  elSetQuietTopbar.addEventListener('change', () => {
-    state.quietTopbar = elSetQuietTopbar.checked;
-    applyVisualPrefs(state);
   });
 
   elSetSpotlight.addEventListener('change', () => {
@@ -1911,6 +2032,13 @@ async function openCommandPalette(): Promise<void> {
     },
     {
       group: '航行模式',
+      label: '新建 Markdown 文档…',
+      sub: '⌘N',
+      keywords: 'new create file markdown',
+      run: () => void createNewDoc(),
+    },
+    {
+      group: '航行模式',
       label: '添加本地 Markdown 文件…',
       sub: '⌘O',
       keywords: 'open add file browse',
@@ -1923,6 +2051,32 @@ async function openCommandPalette(): Promise<void> {
       keywords: 'open add folder directory workspace',
       run: () => void openFolderPicker(),
     },
+    ...(!state.readonly && state.path
+      ? [
+          {
+            group: '当前文档',
+            label: isMacPlatform() ? '在访达中显示当前文件' : '在资源管理器中显示当前文件',
+            keywords: 'reveal finder explorer folder locate show',
+            run: () => {
+              void bridge.revealInFolder(state.path).catch((err) => {
+                const msg = err instanceof Error ? err.message : String(err);
+                showToast(`定位失败: ${msg}`, 2400);
+              });
+            },
+          },
+          {
+            group: '当前文档',
+            label: '复制当前文件路径',
+            keywords: 'copy path location file',
+            run: () => {
+              void navigator.clipboard
+                .writeText(state.path)
+                .then(() => showToast('已复制文件路径', 1500))
+                .catch(() => showToast('复制失败，请检查剪贴板权限', 2000));
+            },
+          },
+        ]
+      : []),
     {
       group: '航行模式',
       label: '潜水 · 沉浸式纯净阅读',
@@ -2325,6 +2479,7 @@ function bindEvents(): void {
     e.stopPropagation();
     setAddMenuOpen(elAddMenu.hidden);
   });
+  elBtnNewFile.addEventListener('click', () => void createNewDoc());
   elBtnAddFile.addEventListener('click', () => void openFilePicker());
   elBtnAddFolder.addEventListener('click', () => void openFolderPicker());
   document.addEventListener('pointerdown', (e) => {
@@ -2357,6 +2512,7 @@ function bindEvents(): void {
         scrollRaf = 0;
         updateProgress();
         schedulePersistDepth();
+        syncEditorFromPreviewScroll();
         highlightActiveToc(elPreviewScroll, cachedHeadings, elTocList);
         if (Date.now() >= indexScrollLockUntil) {
           highlightActiveIndex(elPreviewScroll, elIndexList, cachedIndexAnchors);
@@ -2569,6 +2725,12 @@ function bindEvents(): void {
     (e) => {
       const mod = e.metaKey || e.ctrlKey;
       const lowerKey = e.key.toLowerCase();
+
+      if (mod && !e.altKey && !e.shiftKey && e.code === 'KeyN') {
+        e.preventDefault();
+        void createNewDoc();
+        return;
+      }
 
       if (mod && !e.altKey && !e.shiftKey && e.code === 'KeyO') {
         e.preventDefault();

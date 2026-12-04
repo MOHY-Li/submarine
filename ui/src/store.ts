@@ -292,14 +292,14 @@ function normalizeFontStyle(input: unknown): FontStyle {
   return 'sans';
 }
 
+export const AUTO_SAVE_DELAY_MS = 600;
+
 export function createInitialState(): AppState {
   const prefs = loadPrefs();
   const theme = normalizeThemeChoice(prefs.theme) ?? 'auto';
   const wideScreen = typeof window === 'undefined' ? true : window.innerWidth >= 1024;
   const width: ContentWidth =
     prefs.width === 'wide' || prefs.width === 'full' ? prefs.width : 'classic';
-  const autoSaveDelay =
-    prefs.autoSaveDelay === 350 || prefs.autoSaveDelay === 1200 ? prefs.autoSaveDelay : 650;
   const library = sanitizeLibrary(prefs.library);
   const sidebarOpen =
     typeof prefs.sidebarOpen === 'boolean'
@@ -335,12 +335,12 @@ export function createInitialState(): AppState {
     fontSize: typeof prefs.fontSize === 'number' ? clamp(prefs.fontSize, 13, 22) : 16.5,
     lineHeight: typeof prefs.lineHeight === 'number' ? clamp(prefs.lineHeight, 1.5, 2.1) : 1.78,
     vimEnabled: Boolean(prefs.vimEnabled),
-    autoSaveDelay,
+    autoSaveDelay: AUTO_SAVE_DELAY_MS,
     editorFontSize:
       typeof prefs.editorFontSize === 'number' ? clamp(prefs.editorFontSize, 12.5, 18) : 14.5,
     editorLineNumbers:
       typeof prefs.editorLineNumbers === 'boolean' ? prefs.editorLineNumbers : true,
-    quietTopbar: typeof prefs.quietTopbar === 'boolean' ? prefs.quietTopbar : true,
+    quietTopbar: true,
     spotlight: Boolean(prefs.spotlight),
     lastDocPath: typeof prefs.lastDocPath === 'string' ? prefs.lastDocPath : '',
     sidebarOpen,
@@ -367,7 +367,7 @@ export function resetPrefsToDefault(state: AppState): void {
   state.fontSize = 16.5;
   state.lineHeight = 1.78;
   state.vimEnabled = false;
-  state.autoSaveDelay = 650;
+  state.autoSaveDelay = AUTO_SAVE_DELAY_MS;
   state.editorFontSize = 14.5;
   state.editorLineNumbers = true;
   state.quietTopbar = true;
@@ -421,4 +421,63 @@ export function toggleTaskCheckboxOnLine(raw: string, lineNumber: number): strin
   );
   if (replaced === line) return null;
   return raw.slice(0, lineStart) + replaced + raw.slice(lineEnd);
+}
+
+export interface LineAnchor {
+  line: number;
+  top: number;
+}
+
+/**
+ * Given sorted (line, top) preview block anchors and a target scrollTop,
+ * linearly interpolate the corresponding floating-point 1-based source line.
+ */
+export function interpolateLineFromScroll(anchors: LineAnchor[], scrollTop: number): number {
+  if (anchors.length === 0) return 1;
+  if (scrollTop <= anchors[0].top) return anchors[0].line;
+  const last = anchors[anchors.length - 1];
+  if (scrollTop >= last.top) return last.line;
+
+  let lo = 0;
+  let hi = anchors.length - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (anchors[mid].top <= scrollTop) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  const a = anchors[lo];
+  const b = anchors[hi];
+  const span = Math.max(1, b.top - a.top);
+  const t = clamp((scrollTop - a.top) / span, 0, 1);
+  return a.line + t * (b.line - a.line);
+}
+
+/**
+ * Given sorted (line, top) preview block anchors and a floating-point 1-based source line,
+ * linearly interpolate the matching preview scrollTop.
+ */
+export function interpolateScrollFromLine(anchors: LineAnchor[], line: number): number {
+  if (anchors.length === 0) return 0;
+  if (line <= anchors[0].line) return Math.max(0, anchors[0].top);
+  const last = anchors[anchors.length - 1];
+  if (line >= last.line) return Math.max(0, last.top);
+
+  let lo = 0;
+  let hi = anchors.length - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (anchors[mid].line <= line) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  const a = anchors[lo];
+  const b = anchors[hi];
+  const span = Math.max(1e-6, b.line - a.line);
+  const t = clamp((line - a.line) / span, 0, 1);
+  return Math.max(0, a.top + t * (b.top - a.top));
 }

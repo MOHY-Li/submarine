@@ -740,6 +740,224 @@ async fn pick_doc_folder(app: AppHandle) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+async fn create_doc_file(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<Option<String>, String> {
+    let base_dir = current_base_dir(&state);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_file_name("untitled.md")
+        .add_filter("Markdown", &["md", "markdown"]);
+    if !base_dir.as_os_str().is_empty() && base_dir.is_dir() {
+        dialog = dialog.set_directory(&base_dir);
+    }
+    dialog.save_file(move |file| {
+        let picked = file.and_then(|f| f.into_path().ok());
+        let _ = tx.send(picked);
+    });
+    let Some(mut target) = rx.await.map_err(|_| "取消新建".to_string())? else {
+        return Ok(None);
+    };
+    if target.extension().is_none() {
+        target.set_extension("md");
+    }
+    let norm = normalize_path(&target);
+    if !norm.exists() {
+        let title = norm
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Untitled");
+        let initial = format!("# {title}\n\n");
+        atomic_write(&norm, initial.as_bytes())
+            .await
+            .map_err(|e| format!("创建文件失败: {e}"))?;
+    }
+    Ok(Some(norm.to_string_lossy().into_owned()))
+}
+
+fn normalize_image_ext(raw_ext: &str) -> Result<&'static str, String> {
+    let clean = raw_ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    match clean.as_str() {
+        "png" => Ok("png"),
+        "jpg" | "jpeg" => Ok("jpg"),
+        "gif" => Ok("gif"),
+        "webp" => Ok("webp"),
+        "svg" => Ok("svg"),
+        "avif" => Ok("avif"),
+        _ => Err(format!("不支持的图片格式: {raw_ext}")),
+    }
+}
+
+fn sanitize_asset_stem(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() || matches!(ch, '-' | '_') {
+            out.push(ch);
+        } else if ch.is_whitespace() || ch == '.' {
+            out.push('-');
+        }
+        if out.chars().count() >= 48 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "image".to_string()
+    } else {
+        trimmed
+    }
+}
+
+async fn write_image_to_assets(
+    doc_dir: &Path,
+    bytes: &[u8],
+    preferred_stem: Option<&str>,
+    raw_ext: &str,
+) -> Result<String, String> {
+    const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+    if bytes.is_empty() {
+        return Err("图片数据为空".to_string());
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err("图片超过 25 MB 上限".to_string());
+    }
+    let ext = normalize_image_ext(raw_ext)?;
+    let assets_dir = doc_dir.join("assets");
+    tokio::fs::create_dir_all(&assets_dir)
+        .await
+        .map_err(|e| format!("创建 assets 目录失败: {e}"))?;
+
+    let base_stem = match preferred_stem {
+        Some(s) if !s.trim().is_empty() => sanitize_asset_stem(s),
+        _ => {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let hash = &fnv1a64_hex(bytes)[..6];
+            format!("img-{secs}-{hash}")
+        }
+    };
+
+    let mut filename = format!("{base_stem}.{ext}");
+    let mut dest = assets_dir.join(&filename);
+    let mut idx = 1usize;
+    while dest.exists() {
+        filename = format!("{base_stem}-{idx}.{ext}");
+        dest = assets_dir.join(&filename);
+        idx += 1;
+        if idx > 999 {
+            return Err("无法生成唯一图片文件名".to_string());
+        }
+    }
+
+    atomic_write(&dest, bytes)
+        .await
+        .map_err(|e| format!("写入图片失败: {e}"))?;
+    Ok(format!("assets/{filename}"))
+}
+
+fn active_doc_dir(state: &DesktopState) -> Result<PathBuf, String> {
+    let cur = state
+        .current
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?
+        .clone();
+    match cur {
+        DocSource::File(p) => p
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "无法定位当前文档所在目录".to_string()),
+        DocSource::Virtual { .. } => {
+            Err("当前为只读内置指南，请先打开或新建本地 .md 文档后再插入图片".to_string())
+        }
+    }
+}
+
+#[tauri::command]
+async fn save_pasted_image(
+    state: State<'_, DesktopState>,
+    bytes: Vec<u8>,
+    ext: String,
+) -> Result<String, String> {
+    let doc_dir = active_doc_dir(&state)?;
+    write_image_to_assets(&doc_dir, &bytes, None, &ext).await
+}
+
+#[tauri::command]
+async fn import_image_file(
+    state: State<'_, DesktopState>,
+    source_path: String,
+) -> Result<String, String> {
+    let doc_dir = active_doc_dir(&state)?;
+    let src = normalize_path(Path::new(&source_path));
+    if !src.is_file() {
+        return Err("拖入的图片文件不存在".to_string());
+    }
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .ok_or_else(|| "无法识别图片扩展名".to_string())?;
+    let _ = normalize_image_ext(ext)?;
+
+    // If the image is already inside the current document directory, link it directly without duplicating.
+    let doc_dir_norm = normalize_path(&doc_dir);
+    if let Ok(rel) = src.strip_prefix(&doc_dir_norm) {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if !rel_str.is_empty() && !rel_str.starts_with("..") {
+            return Ok(rel_str);
+        }
+    }
+
+    let meta = tokio::fs::metadata(&src)
+        .await
+        .map_err(|e| format!("读取图片信息失败: {e}"))?;
+    if meta.len() > 25 * 1024 * 1024 {
+        return Err("图片超过 25 MB 上限".to_string());
+    }
+    let bytes = tokio::fs::read(&src)
+        .await
+        .map_err(|e| format!("读取图片失败: {e}"))?;
+    let stem = src.file_stem().and_then(|s| s.to_str());
+    write_image_to_assets(&doc_dir, &bytes, stem, ext).await
+}
+
+#[tauri::command]
+fn reveal_in_folder(path: String) -> Result<(), String> {
+    let p = normalize_path(Path::new(&path));
+    if !p.exists() {
+        return Err("文件不存在".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg("-R").arg(&p).status();
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("explorer")
+        .arg("/select,")
+        .arg(&p)
+        .status();
+    #[cfg(target_os = "linux")]
+    let status = {
+        let dir = p.parent().unwrap_or_else(|| Path::new("."));
+        std::process::Command::new("xdg-open").arg(dir).status()
+    };
+
+    status
+        .map_err(|e| format!("打开文件管理器失败: {e}"))
+        .and_then(|s| {
+            // Windows explorer.exe often exits with code 1 even on success.
+            if s.success() || cfg!(target_os = "windows") {
+                Ok(())
+            } else {
+                Err("打开文件管理器失败".to_string())
+            }
+        })
+}
+
+#[tauri::command]
 fn inspect_path(path: String) -> PathInfo {
     let p = normalize_path(Path::new(&path));
     let name = p
@@ -1548,6 +1766,10 @@ pub fn run() {
             search_docs,
             pick_doc_file,
             pick_doc_folder,
+            create_doc_file,
+            save_pasted_image,
+            import_image_file,
+            reveal_in_folder,
             inspect_path,
             list_system_fonts,
             check_update,
@@ -1687,6 +1909,28 @@ mod tests {
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "updated");
         assert_eq!(std::fs::read_to_string(&link).unwrap(), "updated");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn write_image_to_assets_validates_and_deduplicates() {
+        let dir = std::env::temp_dir().join(format!("sub-assets-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(write_image_to_assets(&dir, b"abc", Some("bad"), "exe").await.is_err());
+        assert!(write_image_to_assets(&dir, b"", Some("empty"), "png").await.is_err());
+
+        let first = write_image_to_assets(&dir, b"\x89PNGdata1", Some("My Shot"), "png")
+            .await
+            .unwrap();
+        assert_eq!(first, "assets/My-Shot.png");
+
+        let second = write_image_to_assets(&dir, b"\x89PNGdata2", Some("My Shot"), "png")
+            .await
+            .unwrap();
+        assert_eq!(second, "assets/My-Shot-1.png");
+        assert_eq!(std::fs::read(dir.join(&second)).unwrap(), b"\x89PNGdata2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
