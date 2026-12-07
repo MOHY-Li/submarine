@@ -222,15 +222,28 @@ pub fn check_latest_release(current_version: &str) -> Result<UpdateInfo, String>
 }
 
 pub fn open_external_url(url: &str) -> Result<(), String> {
-    if !url.starts_with("https://") && !url.starts_with("http://") {
-        return Err("仅允许打开 HTTP/HTTPS 链接".to_string());
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("https://")
+        && !lower.starts_with("http://")
+        && !lower.starts_with("mailto:")
+    {
+        return Err("仅允许打开 HTTP/HTTPS 或 mailto 链接".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c == '"') {
+        return Err("链接包含非法字符".to_string());
     }
     #[cfg(target_os = "macos")]
-    let status = Command::new("open").arg(url).status();
+    let status = Command::new("open").arg(trimmed).status();
     #[cfg(target_os = "linux")]
-    let status = Command::new("xdg-open").arg(url).status();
+    let status = Command::new("xdg-open").arg(trimmed).status();
     #[cfg(target_os = "windows")]
-    let status = silent_command("cmd").args(["/C", "start", "", url]).status();
+    let status = {
+        // Escape cmd metacharacters or avoid shell parsing via rundll32 url.dll,FileProtocolHandler.
+        silent_command("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .status()
+    };
 
     status
         .map_err(|e| format!("打开浏览器失败: {e}"))

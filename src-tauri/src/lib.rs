@@ -16,7 +16,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri::RunEvent;
 use tauri_plugin_dialog::DialogExt;
 
-use crate::render::{RenderedDoc, fnv1a64_hex, percent_decode, render_markdown};
+use crate::render::{
+    RenderedDoc, fnv1a64_hex, percent_decode, render_markdown_with_scope, scope_tag_for_dir,
+};
 use crate::watcher::{DocWatcher, SelfWriteRing, async_file_mtime, record_self_write};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -111,6 +113,7 @@ enum DocSource {
 struct AppConfig {
     initial_mode: String,
     initial_theme: Option<String>,
+    initial_glass: Option<bool>,
     version: String,
     platform: String,
 }
@@ -214,9 +217,12 @@ async fn read_doc(
             0
         };
         let raw_for_render = raw.clone();
-        let rendered = tokio::task::spawn_blocking(move || render_markdown(&raw_for_render))
-            .await
-            .map_err(|e| format!("渲染失败: {e}"))?;
+        let scope_tag = final_path.parent().and_then(scope_tag_for_dir);
+        let rendered = tokio::task::spawn_blocking(move || {
+            render_markdown_with_scope(&raw_for_render, scope_tag.as_deref())
+        })
+        .await
+        .map_err(|e| format!("渲染失败: {e}"))?;
 
         // Commit shared state only after reading and rendering succeed.
         if let Some(parent) = final_path.parent() {
@@ -297,9 +303,12 @@ async fn read_doc(
                 .unwrap_or_else(|| "Untitled.md".to_string());
 
             let raw_for_render = raw.clone();
-            let rendered = tokio::task::spawn_blocking(move || render_markdown(&raw_for_render))
-                .await
-                .map_err(|e| format!("渲染失败: {e}"))?;
+            let scope_tag = path.parent().and_then(scope_tag_for_dir);
+            let rendered = tokio::task::spawn_blocking(move || {
+                render_markdown_with_scope(&raw_for_render, scope_tag.as_deref())
+            })
+            .await
+            .map_err(|e| format!("渲染失败: {e}"))?;
 
             Ok(DocResponse {
                 path: path.to_string_lossy().into_owned(),
@@ -320,9 +329,12 @@ async fn read_doc(
             readonly,
         } => {
             let raw_for_render = content.clone();
-            let rendered = tokio::task::spawn_blocking(move || render_markdown(&raw_for_render))
-                .await
-                .map_err(|e| format!("渲染失败: {e}"))?;
+            let scope_tag = scope_tag_for_dir(&base_dir);
+            let rendered = tokio::task::spawn_blocking(move || {
+                render_markdown_with_scope(&raw_for_render, scope_tag.as_deref())
+            })
+            .await
+            .map_err(|e| format!("渲染失败: {e}"))?;
 
             Ok(DocResponse {
                 path: name.clone(),
@@ -340,8 +352,12 @@ async fn read_doc(
 }
 
 #[tauri::command]
-async fn render_preview(raw: String) -> Result<RenderedDoc, String> {
-    tokio::task::spawn_blocking(move || render_markdown(&raw))
+async fn render_preview(
+    state: State<'_, DesktopState>,
+    raw: String,
+) -> Result<RenderedDoc, String> {
+    let scope_tag = scope_tag_for_dir(&current_base_dir(&state));
+    tokio::task::spawn_blocking(move || render_markdown_with_scope(&raw, scope_tag.as_deref()))
         .await
         .map_err(|e| format!("渲染失败: {e}"))
 }
@@ -410,9 +426,12 @@ async fn save_doc(
     }
 
     let mtime = async_file_mtime(&target).await;
-    let rendered = tokio::task::spawn_blocking(move || render_markdown(&content))
-        .await
-        .map_err(|e| format!("渲染失败: {e}"))?;
+    let scope_tag = target.parent().and_then(scope_tag_for_dir);
+    let rendered = tokio::task::spawn_blocking(move || {
+        render_markdown_with_scope(&content, scope_tag.as_deref())
+    })
+    .await
+    .map_err(|e| format!("渲染失败: {e}"))?;
 
     Ok(SaveResponse {
         path: target.to_string_lossy().into_owned(),
@@ -1028,6 +1047,101 @@ fn open_external_url(url: String) -> Result<(), String> {
     updater::open_external_url(&url)
 }
 
+fn opaque_window_bg_for_theme(resolved_theme: &str) -> tauri::window::Color {
+    match resolved_theme {
+        "surface" => tauri::window::Color(247, 249, 250, 255),
+        "logbook" => tauri::window::Color(249, 246, 240, 255),
+        "trench" => tauri::window::Color(8, 11, 15, 255),
+        _ => tauri::window::Color(11, 18, 24, 255),
+    }
+}
+
+fn native_theme_for_choice(theme_choice: &str, resolved_theme: &str) -> Option<tauri::Theme> {
+    if theme_choice == "auto" {
+        return None;
+    }
+    match resolved_theme {
+        "surface" | "logbook" => Some(tauri::Theme::Light),
+        _ => Some(tauri::Theme::Dark),
+    }
+}
+
+fn build_glass_effects(
+    resolved_theme: &str,
+    clear_style: bool,
+) -> Option<tauri::utils::config::WindowEffectsConfig> {
+    #[cfg(target_os = "macos")]
+    {
+        use tauri::window::{Color, Effect, EffectState, EffectsBuilder};
+        let glass_effect = if clear_style {
+            Effect::LiquidGlassClear
+        } else {
+            Effect::LiquidGlassRegular
+        };
+        let mut builder = EffectsBuilder::new()
+            .effects([glass_effect, Effect::UnderWindowBackground])
+            .state(EffectState::FollowsWindowActiveState)
+            .interactive(false);
+        // Keep tint ultra-subtle (or none) so native Apple Liquid Glass preserves crisp refraction.
+        if !clear_style {
+            if resolved_theme == "logbook" {
+                builder = builder.color(Color(248, 240, 226, 36));
+            } else if resolved_theme == "trench" {
+                builder = builder.color(Color(6, 10, 16, 34));
+            }
+        }
+        Some(builder.build())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use tauri::window::{Color, Effect, EffectsBuilder};
+        let tint = match (resolved_theme, clear_style) {
+            ("surface", true) => Color(247, 249, 250, 110),
+            ("surface", false) => Color(247, 249, 250, 178),
+            ("logbook", true) => Color(249, 246, 240, 120),
+            ("logbook", false) => Color(249, 246, 240, 192),
+            ("trench", true) => Color(8, 11, 15, 116),
+            ("trench", false) => Color(8, 11, 15, 198),
+            (_, true) => Color(11, 18, 24, 108),
+            (_, false) => Color(11, 18, 24, 184),
+        };
+        Some(
+            EffectsBuilder::new()
+                .effects([Effect::Acrylic])
+                .color(tint)
+                .build(),
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (resolved_theme, clear_style);
+        None
+    }
+}
+
+#[tauri::command]
+fn set_window_glass(
+    window: tauri::WebviewWindow,
+    enabled: bool,
+    theme_choice: String,
+    resolved_theme: String,
+    clear_style: Option<bool>,
+) -> Result<bool, String> {
+    let _ = window.set_theme(native_theme_for_choice(&theme_choice, &resolved_theme));
+    if enabled {
+        if let Some(effects) = build_glass_effects(&resolved_theme, clear_style.unwrap_or(false)) {
+            let _ = window.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+            window
+                .set_effects(Some(effects))
+                .map_err(|e| format!("启用液态玻璃材质失败: {e}"))?;
+            return Ok(true);
+        }
+    }
+    let _ = window.set_effects(None);
+    let _ = window.set_background_color(Some(opaque_window_bg_for_theme(&resolved_theme)));
+    Ok(false)
+}
+
 #[cfg(target_os = "macos")]
 fn collect_system_fonts() -> Vec<String> {
     use std::collections::BTreeSet;
@@ -1432,10 +1546,11 @@ fn find_first_markdown(dir: &Path) -> Option<PathBuf> {
 
 fn parse_cli_args<I: IntoIterator<Item = String>>(
     args: I,
-) -> (Option<String>, String, Option<String>) {
+) -> (Option<String>, String, Option<String>, Option<bool>) {
     let mut target: Option<String> = None;
     let mut initial_mode = "preview".to_string();
     let mut initial_theme: Option<String> = None;
+    let mut initial_glass: Option<bool> = None;
 
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
@@ -1448,6 +1563,12 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(
             "--theme" => {
                 initial_theme = it.next();
             }
+            "--glass" => {
+                initial_glass = Some(true);
+            }
+            "--no-glass" => {
+                initial_glass = Some(false);
+            }
             other if !other.starts_with('-') => {
                 if target.is_none() {
                     target = Some(other.to_string());
@@ -1456,18 +1577,25 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(
             _ => {}
         }
     }
-    (target, initial_mode, initial_theme)
+    (target, initial_mode, initial_theme, initial_glass)
 }
 
-fn initial_source_from_args() -> (DocSource, PathBuf, String, Option<String>) {
+fn initial_source_from_args() -> (DocSource, PathBuf, String, Option<String>, Option<bool>) {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let (target, initial_mode, initial_theme) = parse_cli_args(std::env::args().skip(1));
+    let (target, initial_mode, initial_theme, initial_glass) =
+        parse_cli_args(std::env::args().skip(1));
 
     if let Some(raw_target) = target {
         let abs = resolve_doc_path(&cwd, &raw_target);
         if abs.is_dir() {
             if let Some(found) = find_first_markdown(&abs) {
-                return (DocSource::File(found), abs, initial_mode, initial_theme);
+                return (
+                    DocSource::File(found),
+                    abs,
+                    initial_mode,
+                    initial_theme,
+                    initial_glass,
+                );
             }
             return (
                 DocSource::Virtual {
@@ -1479,13 +1607,20 @@ fn initial_source_from_args() -> (DocSource, PathBuf, String, Option<String>) {
                 abs,
                 initial_mode,
                 initial_theme,
+                initial_glass,
             );
         }
         let root = abs
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| cwd.clone());
-        return (DocSource::File(abs), root, initial_mode, initial_theme);
+        return (
+            DocSource::File(abs),
+            root,
+            initial_mode,
+            initial_theme,
+            initial_glass,
+        );
     }
 
     (
@@ -1498,6 +1633,7 @@ fn initial_source_from_args() -> (DocSource, PathBuf, String, Option<String>) {
         PathBuf::new(),
         initial_mode,
         initial_theme,
+        initial_glass,
     )
 }
 
@@ -1611,7 +1747,8 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry
 }
 
 pub fn run() {
-    let (initial_source, root_dir, initial_mode, initial_theme) = initial_source_from_args();
+    let (initial_source, root_dir, initial_mode, initial_theme, initial_glass) =
+        initial_source_from_args();
     let platform = std::env::consts::OS.to_string();
     let self_write: SelfWriteRing = Arc::new(Mutex::new(VecDeque::new()));
     let mut initial_opened = HashSet::new();
@@ -1622,7 +1759,7 @@ pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
-        let (target_arg, _, _) = parse_cli_args(args.into_iter().skip(1));
+        let (target_arg, _, _, _) = parse_cli_args(args.into_iter().skip(1));
         if let Some(raw_target) = target_arg {
             let base = if cwd.is_empty() {
                 PathBuf::from(".")
@@ -1656,6 +1793,7 @@ pub fn run() {
             config: AppConfig {
                 initial_mode,
                 initial_theme,
+                initial_glass,
                 version: VERSION.to_string(),
                 platform,
             },
@@ -1706,7 +1844,7 @@ pub fn run() {
                     Ok(bytes) => HttpResponse::builder()
                         .status(StatusCode::OK)
                         .header(header::CONTENT_TYPE, mime_for_path(&target))
-                        .header(header::CACHE_CONTROL, "private, max-age=2")
+                        .header(header::CACHE_CONTROL, "no-store")
                         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
                         .body(bytes)
                         .unwrap(),
@@ -1774,7 +1912,8 @@ pub fn run() {
             list_system_fonts,
             check_update,
             install_update,
-            open_external_url
+            open_external_url,
+            set_window_glass
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Submarine app");
@@ -1932,5 +2071,33 @@ mod tests {
         assert_eq!(second, "assets/My-Shot-1.png");
         assert_eq!(std::fs::read(dir.join(&second)).unwrap(), b"\x89PNGdata2");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glass_theme_helpers_map_themes_cleanly() {
+        assert_eq!(opaque_window_bg_for_theme("abyss"), tauri::window::Color(11, 18, 24, 255));
+        assert_eq!(opaque_window_bg_for_theme("surface"), tauri::window::Color(247, 249, 250, 255));
+        assert_eq!(opaque_window_bg_for_theme("logbook"), tauri::window::Color(249, 246, 240, 255));
+        assert_eq!(opaque_window_bg_for_theme("trench"), tauri::window::Color(8, 11, 15, 255));
+
+        assert_eq!(native_theme_for_choice("auto", "abyss"), None);
+        assert_eq!(native_theme_for_choice("surface", "surface"), Some(tauri::Theme::Light));
+        assert_eq!(native_theme_for_choice("logbook", "logbook"), Some(tauri::Theme::Light));
+        assert_eq!(native_theme_for_choice("abyss", "abyss"), Some(tauri::Theme::Dark));
+        assert_eq!(native_theme_for_choice("trench", "trench"), Some(tauri::Theme::Dark));
+
+        #[cfg(target_os = "macos")]
+        {
+            let cfg = build_glass_effects("abyss", false).expect("macos regular glass");
+            assert_eq!(cfg.effects.len(), 2);
+            assert!(!cfg.interactive);
+            assert!(cfg.radius.is_none());
+            assert!(cfg.color.is_none());
+            let warm = build_glass_effects("logbook", false).expect("macos warm glass");
+            assert!(warm.color.is_some());
+            let clear = build_glass_effects("logbook", true).expect("macos clear glass");
+            assert_eq!(clear.effects[0], tauri::window::Effect::LiquidGlassClear);
+            assert!(clear.color.is_none());
+        }
     }
 }

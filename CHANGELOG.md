@@ -2,6 +2,20 @@
 
 本项目遵循 [语义化版本 (SemVer)](https://semver.org/lang/zh-CN/)。
 
+## [0.4.0] - 2026-12-07
+
+### 新增
+- **原生液态玻璃质感（Liquid Glass）与 `0% – 100%` 实时通透度滑杆**：
+  - 设置页「外观与排印」主题卡片下方新增独立「液态玻璃质感」开关（同时支持 `⌘K` 一键切换与 `--glass` / `--no-glass` 启动参数），与 Auto / Abyss / Surface / Logbook / Trench 五档主题自由组合，并同步窗口原生深浅外观。
+  - macOS 26/27+ 使用 AppKit 原生 `NSGlassEffectView`（`Regular` 与 `≥80%` 自动切换 `Clear` 材质），macOS 15 及以下自动降级为 `UnderWindowBackground`，Windows 映射为原生 `Acrylic`，Linux 自动回退为纯 CSS 光学描边。
+  - 开启后展开 `0% – 100%` 通透度滑杆（`0%` 柔和磨砂毛玻璃 ⇄ `50%` 分层均衡 ⇄ `100%` 水晶通透）；拖动过程纯 CSS 变量实时插值，零 IPC、零重建原生视图、零大面积 CSS `backdrop-filter`，静置 CPU/内存占用与关闭玻璃持平。
+
+### 修复与体验优化
+- **原生 HTML 图片与媒体加载修复**：`render.rs` 统一转写 HTML 块/内联中 `<img>` / `<source>` / `<video>` / `<audio>` 的本地 `src` / `poster` / `srcset` 为 `subasset://` 协议，兼容 `#fragment`（如 `#gh-dark-mode-only`）、`?query` 与 `file://` URL，跳过 HTML 注释并自动补全 `data-line` 收录进左侧「索引」栏。
+- **跨目录同名图片缓存隔离**：`subasset://` 附带当前文档目录指纹 `&d=<hash>` 且返回 `Cache-Control: no-store`，避免切换不同文件夹下同名图片时命中旧缓存串图。
+- **链接与排版修正**：点击带外层 `<a>` 的图片/徽章改为优先响应链接且阻止 WebView 误跳转；支持 GitHub 风格 Emoji 锚点（如 `#-安装与更新`）与安全 URI 解码；修复内联徽章竖排与定宽 SVG Logo 多余方框；`is_safe_html` 改为仅扫描标签属性区内的 `on*=`，不再误杀普通正文里的 `one = 1`；新增 `mailto:` 外链支持并加固 Windows URL 打开方式。
+- **侧栏「文件夹」与「已添加文件」双独立滚动舱**：将底部向上展开的「文件」区拆分为上方文件夹区与下方直接文件区，统一补齐 `flex-shrink: 0` 并保持重绘滚动位置，大文件夹展开不再把直接打开的文件顶出视野或挤压截断。
+
 ## [0.3.0] - 2026-12-04
 
 ### 新增与打磨

@@ -114,6 +114,8 @@ export interface AppState {
   stats: DocStats;
   mode: ViewMode;
   theme: ThemeChoice;
+  glass: boolean;
+  glassClarity: number;
   font: FontStyle;
   bodyFontCustom: string;
   monoFont: string;
@@ -190,6 +192,8 @@ export function saveScrollPos(path: string, top: number, maxScroll: number): voi
 
 interface StoredPrefs {
   theme?: string;
+  glass?: boolean;
+  glassClarity?: number;
   font?: FontStyle;
   bodyFontCustom?: string;
   monoFont?: string;
@@ -252,6 +256,8 @@ export function savePrefs(state: AppState): void {
   try {
     const prefs: StoredPrefs = {
       theme: state.theme,
+      glass: state.glass,
+      glassClarity: state.glassClarity,
       font: state.font,
       bodyFontCustom: state.bodyFontCustom,
       monoFont: state.monoFont,
@@ -327,6 +333,11 @@ export function createInitialState(): AppState {
     stats: { words: 0, chars: 0, lines: 0, readingMinutes: 0 },
     mode: 'preview',
     theme,
+    glass: Boolean(prefs.glass),
+    glassClarity:
+      typeof prefs.glassClarity === 'number' && !Number.isNaN(prefs.glassClarity)
+        ? Math.round(clamp(prefs.glassClarity, 0, 100))
+        : 50,
     font: normalizeFontStyle(prefs.font),
     bodyFontCustom: typeof prefs.bodyFontCustom === 'string' ? prefs.bodyFontCustom : '',
     monoFont: typeof prefs.monoFont === 'string' && prefs.monoFont.trim() ? prefs.monoFont : 'auto',
@@ -359,6 +370,8 @@ export function createInitialState(): AppState {
 
 export function resetPrefsToDefault(state: AppState): void {
   state.theme = 'auto';
+  state.glass = false;
+  state.glassClarity = 50;
   state.font = 'sans';
   state.bodyFontCustom = '';
   state.monoFont = 'auto';
@@ -376,9 +389,26 @@ export function resetPrefsToDefault(state: AppState): void {
   applyVisualPrefs(state);
 }
 
+export const GLASS_CLEAR_THRESHOLD = 80;
+
+export function applyGlassClarityVars(clarity: number): void {
+  const root = document.documentElement;
+  const t = clamp(clarity, 0, 100) / 100;
+  // Gentle quadratic easing gives extra precision in the comfortable 0-70% frosted reading zone
+  // while opening up cleanly into crystal-clear glass at 80-100%.
+  const k = 0.4 * t + 0.6 * t * t;
+  root.style.setProperty('--glass-t', t.toFixed(4));
+  root.style.setProperty('--glass-k', k.toFixed(4));
+}
+
 export function applyVisualPrefs(state: AppState): void {
   const root = document.documentElement;
   root.dataset.theme = resolveTheme(state.theme);
+  root.dataset.glass = state.glass ? 'on' : 'off';
+  if (!state.glass) {
+    root.dataset.glassSurface = 'off';
+  }
+  applyGlassClarityVars(state.glassClarity);
   root.dataset.font = state.font;
   root.dataset.ligatures = state.fontLigatures ? 'on' : 'off';
   root.dataset.width = state.width;

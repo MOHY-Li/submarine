@@ -16,6 +16,18 @@
           const theme = stored === 'auto' ? (dark ? 'abyss' : 'surface') : (valid.includes(stored) ? stored : (dark ? 'abyss' : 'surface'));
           const r = document.documentElement;
           r.dataset.theme = theme;
+          const plat = navigator.platform || navigator.userAgent || '';
+          if (p.glass) {
+            r.dataset.glass = 'on';
+            r.dataset.glassSurface = /Mac|Win/i.test(plat) ? 'native' : 'css';
+          } else {
+            r.dataset.glass = 'off';
+            r.dataset.glassSurface = 'off';
+          }
+          const c = typeof p.glassClarity === 'number' ? Math.max(0, Math.min(100, p.glassClarity)) : 50;
+          const t = c / 100;
+          r.style.setProperty('--glass-t', t.toFixed(4));
+          r.style.setProperty('--glass-k', (0.4 * t + 0.6 * t * t).toFixed(4));
           if (p.font) r.dataset.font = p.font;
           if (p.fontLigatures === false) r.dataset.ligatures = 'off';
           else r.dataset.ligatures = 'on';
@@ -24,7 +36,7 @@
           if (typeof p.lineHeight === 'number') r.style.setProperty('--line-height', String(p.lineHeight));
           if (typeof p.editorFontSize === 'number') r.style.setProperty('--editor-font-size', p.editorFontSize + 'px');
           if (typeof p.sidebarWidth === 'number') r.style.setProperty('--sidebar-width', Math.round(p.sidebarWidth) + 'px');
-          if (/Mac/i.test(navigator.platform || navigator.userAgent)) r.dataset.platform = 'macos';
+          if (/Mac/i.test(plat)) r.dataset.platform = 'macos';
         } catch {}
       })();
     </script>
@@ -280,6 +292,27 @@
                   <span class="tc-preview tc-trench"><i></i><i></i><b></b></span>
                   <span class="tc-name">Trench 海沟</span>
                 </button>
+              </div>
+            </div>
+
+            <div class="set-row">
+              <div class="set-label">
+                <span>液态玻璃质感</span>
+                <small>启用系统原生光学玻璃底材，侧栏与浮层通透、正文轻雾护眼</small>
+              </div>
+              <label class="toggle-switch" aria-label="液态玻璃质感">
+                <input id="set-glass" type="checkbox" />
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+
+            <div id="set-glass-clarity-row" class="set-row set-subrow" hidden>
+              <div class="set-label">
+                <span>玻璃通透度 · <em id="set-glass-clarity-val">50%</em></span>
+                <small>0% 柔和磨砂毛玻璃 · 100% 水晶通透（≥80% 启用原生 Clear 玻璃）</small>
+              </div>
+              <div class="range-wrap">
+                <input id="set-glass-clarity" type="range" min="0" max="100" step="1" value="50" aria-label="玻璃通透度" />
               </div>
             </div>
 

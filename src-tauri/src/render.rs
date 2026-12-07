@@ -67,6 +67,15 @@ pub fn fnv1a64_hex(input: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
+pub fn scope_tag_for_dir(dir: &std::path::Path) -> Option<String> {
+    let s = dir.to_string_lossy();
+    if s.is_empty() {
+        return None;
+    }
+    let full = fnv1a64_hex(s.as_bytes());
+    Some(full[..8].to_string())
+}
+
 fn comrak_options() -> Options<'static> {
     let mut options = Options::default();
     options.extension.strikethrough = true;
@@ -180,7 +189,12 @@ fn unquote(s: &str) -> String {
     }
 }
 
+#[cfg(test)]
 pub fn render_markdown(raw: &str) -> RenderedDoc {
+    render_markdown_with_scope(raw, None)
+}
+
+pub fn render_markdown_with_scope(raw: &str, scope_tag: Option<&str>) -> RenderedDoc {
     let stats = compute_stats(raw);
     let content_hash = fnv1a64_hex(raw.as_bytes());
     let (meta, body, line_offset) = parse_frontmatter(raw);
@@ -199,6 +213,7 @@ pub fn render_markdown(raw: &str) -> RenderedDoc {
         &options,
         line_offset,
         line_offset.max(1),
+        scope_tag,
         &mut toc,
         &mut index,
         &mut slug_counts,
@@ -219,12 +234,14 @@ pub fn render_markdown(raw: &str) -> RenderedDoc {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transform_node<'a>(
     arena: &'a Arena<AstNode<'a>>,
     node: &'a AstNode<'a>,
     options: &Options<'static>,
     line_offset: usize,
     parent_line: usize,
+    scope_tag: Option<&str>,
     toc: &mut Vec<TocItem>,
     index: &mut Vec<DocIndexItem>,
     slug_counts: &mut HashMap<String, usize>,
@@ -247,12 +264,25 @@ fn transform_node<'a>(
                         block_type: 6,
                         literal: escaped,
                     });
+                } else {
+                    let rewritten = rewrite_html_media_urls(&hb.literal, line, scope_tag, index);
+                    if rewritten != hb.literal {
+                        child.data.borrow_mut().value = NodeValue::HtmlBlock(NodeHtmlBlock {
+                            block_type: hb.block_type,
+                            literal: rewritten,
+                        });
+                    }
                 }
                 continue;
             }
             NodeValue::HtmlInline(ref literal) => {
                 if !is_safe_html(literal) {
                     child.data.borrow_mut().value = NodeValue::Text(literal.clone());
+                } else {
+                    let rewritten = rewrite_html_media_urls(literal, line, scope_tag, index);
+                    if rewritten != *literal {
+                        child.data.borrow_mut().value = NodeValue::HtmlInline(rewritten);
+                    }
                 }
                 continue;
             }
@@ -264,7 +294,7 @@ fn transform_node<'a>(
                 }
             }
             NodeValue::Image(ref img) => {
-                let rewritten = rewrite_asset_url(&img.url);
+                let rewritten = rewrite_asset_url(&img.url, scope_tag);
                 let alt = collect_plain_text(child);
                 let alt_trimmed = alt.trim();
                 if index.len() < MAX_INDEX_ITEMS {
@@ -314,6 +344,7 @@ fn transform_node<'a>(
                     options,
                     line_offset,
                     line,
+                    scope_tag,
                     toc,
                     index,
                     slug_counts,
@@ -429,6 +460,7 @@ fn transform_node<'a>(
                         options,
                         line_offset,
                         line,
+                        scope_tag,
                         toc,
                         index,
                         slug_counts,
@@ -464,6 +496,7 @@ fn transform_node<'a>(
                     options,
                     line_offset,
                     line,
+                    scope_tag,
                     toc,
                     index,
                     slug_counts,
@@ -505,6 +538,7 @@ fn transform_node<'a>(
             options,
             line_offset,
             line,
+            scope_tag,
             toc,
             index,
             slug_counts,
@@ -748,7 +782,7 @@ fn unique_slug(text: &str, counts: &mut HashMap<String, usize>) -> String {
     }
 }
 
-fn rewrite_asset_url(url: &str) -> String {
+fn rewrite_asset_url(url: &str, scope_tag: Option<&str>) -> String {
     let trimmed = url.trim();
     let lower = trimmed.to_ascii_lowercase();
     if trimmed.is_empty()
@@ -761,8 +795,300 @@ fn rewrite_asset_url(url: &str) -> String {
     {
         return url.to_string();
     }
-    let normalized = trimmed.replace('\\', "/");
-    format!("{ASSET_PREFIX}{}", percent_encode(&normalized))
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let local_raw = without_frag.split('?').next().unwrap_or(without_frag).trim();
+    if local_raw.is_empty() {
+        return url.to_string();
+    }
+    let local_path = if local_raw.len() >= 7 && local_raw[..7].eq_ignore_ascii_case("file://") {
+        let rest = &local_raw[7..];
+        let decoded = percent_decode(rest);
+        // Handle Windows file:///C:/path -> C:/path
+        let b = decoded.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            decoded[1..].to_string()
+        } else {
+            decoded
+        }
+    } else {
+        local_raw.to_string()
+    };
+    let normalized = local_path.replace('\\', "/");
+    let encoded = percent_encode(&normalized);
+    if let Some(tag) = scope_tag.filter(|t| !t.is_empty()) {
+        format!("{ASSET_PREFIX}{encoded}&d={tag}")
+    } else {
+        format!("{ASSET_PREFIX}{encoded}")
+    }
+}
+
+fn unescape_html_attr(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    s.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+fn rewrite_srcset(value: &str, scope_tag: Option<&str>) -> String {
+    let trimmed = value.trim();
+    if trimmed.to_ascii_lowercase().starts_with("data:") {
+        return value.to_string();
+    }
+    let mut parts = Vec::new();
+    for candidate in value.split(',') {
+        let c = candidate.trim();
+        if c.is_empty() {
+            continue;
+        }
+        let mut split = c.splitn(2, char::is_whitespace);
+        let url = split.next().unwrap_or("");
+        let rest = split.next().map(str::trim).unwrap_or("");
+        let rewritten = rewrite_asset_url(url, scope_tag);
+        if rest.is_empty() {
+            parts.push(rewritten);
+        } else {
+            parts.push(format!("{rewritten} {rest}"));
+        }
+    }
+    parts.join(", ")
+}
+
+fn is_media_tag_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("img")
+        || name.eq_ignore_ascii_case("source")
+        || name.eq_ignore_ascii_case("video")
+        || name.eq_ignore_ascii_case("audio")
+}
+
+fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => return Some(i),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rewrite_html_media_urls(
+    html: &str,
+    base_line: usize,
+    scope_tag: Option<&str>,
+    index: &mut Vec<DocIndexItem>,
+) -> String {
+    if !html.contains('<') {
+        return html.to_string();
+    }
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len() + 32);
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        let Some(rel_lt) = html[pos..].find('<') else {
+            out.push_str(&html[pos..]);
+            break;
+        };
+        let lt = pos + rel_lt;
+        out.push_str(&html[pos..lt]);
+
+        // Skip HTML comments verbatim so commented-out tags are never rewritten or indexed.
+        if html[lt..].starts_with("<!--") {
+            if let Some(end_rel) = html[lt + 4..].find("-->") {
+                let end = lt + 4 + end_rel + 3;
+                out.push_str(&html[lt..end]);
+                pos = end;
+            } else {
+                out.push_str(&html[lt..]);
+                break;
+            }
+            continue;
+        }
+
+        let name_start = lt + 1;
+        let mut name_end = name_start;
+        while name_end < bytes.len() && bytes[name_end].is_ascii_alphanumeric() {
+            name_end += 1;
+        }
+        let tag_name = &html[name_start..name_end];
+        let valid_boundary = name_end < bytes.len()
+            && (bytes[name_end].is_ascii_whitespace()
+                || bytes[name_end] == b'/'
+                || bytes[name_end] == b'>');
+
+        if !valid_boundary || !is_media_tag_name(tag_name) {
+            out.push('<');
+            pos = lt + 1;
+            continue;
+        }
+
+        let Some(gt) = find_tag_end(bytes, name_end) else {
+            out.push_str(&html[lt..]);
+            break;
+        };
+
+        let is_img = tag_name.eq_ignore_ascii_case("img");
+        let mut rewritten_tag = String::with_capacity(gt - lt + 64);
+        rewritten_tag.push_str(&html[lt..name_end]);
+
+        let mut img_alt: Option<String> = None;
+        let mut img_local_src: Option<String> = None;
+        let mut has_data_line = false;
+
+        let mut i = name_end;
+        while i < gt {
+            // Preserve whitespace and stray slashes cleanly.
+            let ws_start = i;
+            while i < gt && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+                i += 1;
+            }
+            rewritten_tag.push_str(&html[ws_start..i]);
+            if i >= gt {
+                break;
+            }
+
+            let attr_start = i;
+            while i < gt
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'='
+                && bytes[i] != b'/'
+                && bytes[i] != b'>'
+            {
+                i += 1;
+            }
+            let attr_name = &html[attr_start..i];
+            if attr_name.eq_ignore_ascii_case("data-line") {
+                has_data_line = true;
+            }
+            rewritten_tag.push_str(attr_name);
+
+            let eq_ws_start = i;
+            while i < gt && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= gt || bytes[i] != b'=' {
+                rewritten_tag.push_str(&html[eq_ws_start..i]);
+                continue;
+            }
+            // Consume '=' and whitespace after '='.
+            i += 1;
+            while i < gt && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let val_raw_start = i;
+            let (raw_val, quote_char) = if i < gt && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let v_start = i;
+                while i < gt && bytes[i] != q {
+                    i += 1;
+                }
+                let v_end = i;
+                if i < gt && bytes[i] == q {
+                    i += 1;
+                }
+                (&html[v_start..v_end], Some(q as char))
+            } else {
+                let v_start = i;
+                while i < gt && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                (&html[v_start..i], None)
+            };
+
+            let unescaped = unescape_html_attr(raw_val);
+            if attr_name.eq_ignore_ascii_case("alt") && is_img {
+                img_alt = Some(unescaped.trim().to_string());
+                rewritten_tag.push_str(&html[eq_ws_start..i]);
+            } else if attr_name.eq_ignore_ascii_case("src")
+                || attr_name.eq_ignore_ascii_case("poster")
+            {
+                let rewritten = rewrite_asset_url(&unescaped, scope_tag);
+                if rewritten != unescaped {
+                    if is_img && attr_name.eq_ignore_ascii_case("src") {
+                        img_local_src = Some(unescaped.clone());
+                    }
+                    let q = quote_char.unwrap_or('"');
+                    rewritten_tag.push('=');
+                    rewritten_tag.push(q);
+                    rewritten_tag.push_str(&escape_attr(&rewritten));
+                    rewritten_tag.push(q);
+                } else {
+                    rewritten_tag.push_str(&html[eq_ws_start..val_raw_start]);
+                    rewritten_tag.push_str(&html[val_raw_start..i]);
+                }
+            } else if attr_name.eq_ignore_ascii_case("srcset") {
+                let rewritten = rewrite_srcset(&unescaped, scope_tag);
+                if rewritten != unescaped {
+                    let q = quote_char.unwrap_or('"');
+                    rewritten_tag.push('=');
+                    rewritten_tag.push(q);
+                    rewritten_tag.push_str(&escape_attr(&rewritten));
+                    rewritten_tag.push(q);
+                } else {
+                    rewritten_tag.push_str(&html[eq_ws_start..i]);
+                }
+            } else {
+                rewritten_tag.push_str(&html[eq_ws_start..i]);
+            }
+        }
+
+        if let Some(src_path) = img_local_src {
+            let line_delta = html[..lt].bytes().filter(|&b| b == b'\n').count();
+            let img_line = base_line + line_delta;
+            if !has_data_line {
+                // Insert data-line before any trailing self-closing '/' so index jumps land directly on the image.
+                let trimmed_len = rewritten_tag.trim_end().len();
+                let is_self_closing = rewritten_tag[..trimmed_len].ends_with('/');
+                if is_self_closing {
+                    let slash_idx = trimmed_len - 1;
+                    rewritten_tag.insert_str(slash_idx, &format!(" data-line=\"{img_line}\" "));
+                } else {
+                    let _ = write!(rewritten_tag, " data-line=\"{img_line}\"");
+                }
+            }
+            if index.len() < MAX_INDEX_ITEMS {
+                let fallback = src_path
+                    .trim()
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("图片");
+                let label_src = img_alt
+                    .as_deref()
+                    .filter(|a| !a.is_empty())
+                    .unwrap_or(fallback);
+                index.push(DocIndexItem {
+                    kind: "image".to_string(),
+                    label: truncate_chars(label_src, 36),
+                    detail: format!("L{img_line}"),
+                    line: img_line,
+                    checked: None,
+                });
+            }
+        }
+
+        rewritten_tag.push('>');
+        out.push_str(&rewritten_tag);
+        pos = gt + 1;
+    }
+
+    out
 }
 
 pub fn percent_encode(input: &str) -> String {
@@ -850,24 +1176,75 @@ fn is_safe_html(html: &str) -> bool {
     if forbidden.iter().any(|f| lower.contains(f)) {
         return false;
     }
+    // Check inline event handler attributes (on*=) strictly inside HTML tag attribute zones
+    // so normal prose like `<p>one = 1</p>` or URL query `?on=1` never gets falsely escaped.
     let bytes = lower.as_bytes();
-    for i in 0..bytes.len().saturating_sub(3) {
-        if (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'/')
-            && bytes[i] == b'o'
-            && bytes[i + 1] == b'n'
-            && bytes[i + 2].is_ascii_alphabetic()
-        {
-            let mut j = i + 3;
-            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
-                j += 1;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(rel_lt) = lower[pos..].find('<') else {
+            break;
+        };
+        let lt = pos + rel_lt;
+        if lower[lt..].starts_with("<!--") {
+            if let Some(end_rel) = lower[lt + 4..].find("-->") {
+                pos = lt + 4 + end_rel + 3;
+                continue;
             }
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
+            break;
+        }
+        let mut i = lt + 1;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'!' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let gt = find_tag_end(bytes, i).unwrap_or(bytes.len());
+        while i < gt {
+            while i < gt && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+                i += 1;
             }
-            if j < bytes.len() && bytes[j] == b'=' {
-                return false;
+            if i >= gt {
+                break;
+            }
+            let attr_start = i;
+            while i < gt
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'='
+                && bytes[i] != b'/'
+                && bytes[i] != b'>'
+            {
+                i += 1;
+            }
+            let attr_name = &lower[attr_start..i];
+            while i < gt && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < gt && bytes[i] == b'=' {
+                if attr_name.len() >= 3
+                    && attr_name.starts_with("on")
+                    && attr_name.as_bytes()[2..].iter().all(u8::is_ascii_alphabetic)
+                {
+                    return false;
+                }
+                i += 1;
+                while i < gt && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < gt && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                    let q = bytes[i];
+                    i += 1;
+                    while i < gt && bytes[i] != q {
+                        i += 1;
+                    }
+                    if i < gt {
+                        i += 1;
+                    }
+                } else {
+                    while i < gt && !bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                }
             }
         }
+        pos = if gt < bytes.len() { gt + 1 } else { bytes.len() };
     }
     true
 }
@@ -1052,6 +1429,46 @@ mod tests {
         assert!(doc.html.contains("loading=\"lazy\" decoding=\"async\""));
         assert!(doc.html.contains("class=\"table-wrap\""));
         assert!(!doc.html.contains("<td data-line="));
+    }
+
+    #[test]
+    fn rewrites_raw_html_media_urls_and_local_fragments() {
+        let md = "<div align=\"center\">\n\
+            <!-- <img src=\"./docs/assets/commented.png\" alt=\"Commented\" /> -->\n\
+            <img src=\"./docs/assets/preview-abyss.png\" alt=\"深海预览\" width=\"100%\" />\n\
+            <img src=\"./docs/assets/logo.svg#gh-dark-mode-only\" alt=\"Logo\" />\n\
+            <img src=\"https://img.shields.io/badge/test-ok-green\" alt=\"Badge\" />\n\
+            <picture><source srcset=\"./img/a.png 1x, ./img/a@2x.png 2x\" /></picture>\n\
+            </div>\n\n\
+            Inline <img src='./assets/inline pic.png' alt='Inline' /> image.\n";
+        let doc = render_markdown_with_scope(md, Some("deadbeef"));
+        assert!(doc.html.contains("<!-- <img src=\"./docs/assets/commented.png\" alt=\"Commented\" /> -->"));
+        assert!(doc.html.contains(&format!(
+            "src=\"{ASSET_PREFIX}./docs/assets/preview-abyss.png&amp;d=deadbeef\""
+        )));
+        assert!(doc.html.contains("data-line=\"3\""));
+        assert!(doc.html.contains(&format!("src=\"{ASSET_PREFIX}./docs/assets/logo.svg&amp;d=deadbeef\"")));
+        assert!(doc.html.contains("src=\"https://img.shields.io/badge/test-ok-green\""));
+        assert!(doc.html.contains(&format!(
+            "srcset=\"{ASSET_PREFIX}./img/a.png&amp;d=deadbeef 1x, {ASSET_PREFIX}./img/a%402x.png&amp;d=deadbeef 2x\""
+        )));
+        assert!(doc.html.contains(&format!("src='{ASSET_PREFIX}./assets/inline%20pic.png&amp;d=deadbeef'")));
+        let img_labels: Vec<&str> = doc
+            .index
+            .iter()
+            .filter(|i| i.kind == "image")
+            .map(|i| i.label.as_str())
+            .collect();
+        assert_eq!(img_labels, vec!["深海预览", "Logo", "Inline"]);
+    }
+
+    #[test]
+    fn html_sanitizer_blocks_event_handlers_without_false_positives_in_prose() {
+        assert!(is_safe_html("<p>Check one = 1 and only = true</p>"));
+        assert!(is_safe_html("<a href=\"https://example.com/?on=1&only=2\">link</a>"));
+        assert!(!is_safe_html("<img src=\"x\" onerror=\"alert(1)\" />"));
+        assert!(!is_safe_html("<div ONCLICK = 'evil()'>x</div>"));
+        assert!(!is_safe_html("<svg/onload=alert(1)>"));
     }
 
     fn gen_long_text(target_bytes: usize) -> String {

@@ -26,7 +26,9 @@ import {
 import { patchArticle, replaceArticle } from './patcher';
 import {
   DEFAULT_SIDEBAR_WIDTH,
+  GLASS_CLEAR_THRESHOLD,
   THEME_CHOICES,
+  applyGlassClarityVars,
   applyVisualPrefs,
   createInitialState,
   interpolateLineFromScroll,
@@ -85,6 +87,10 @@ const elUpdatePopoverDesc = $<HTMLElement>('update-popover-desc');
 const elBtnUpdatePopoverClose = $<HTMLButtonElement>('btn-update-popover-close');
 const elBtnPopoverInstall = $<HTMLButtonElement>('btn-popover-install');
 const elBtnPopoverRelease = $<HTMLButtonElement>('btn-popover-release');
+const elSetGlass = $<HTMLInputElement>('set-glass');
+const elSetGlassClarityRow = $<HTMLElement>('set-glass-clarity-row');
+const elSetGlassClarity = $<HTMLInputElement>('set-glass-clarity');
+const elSetGlassClarityVal = $<HTMLElement>('set-glass-clarity-val');
 const elSetBodyFontSelect = $<HTMLSelectElement>('set-body-font-select');
 const elSetMonoFontSelect = $<HTMLSelectElement>('set-mono-font-select');
 const elSetLigatures = $<HTMLInputElement>('set-ligatures');
@@ -704,6 +710,29 @@ function removeLibraryItem(path: string): void {
   renderFileSidebar();
 }
 
+function scrollFileSections(folderPath?: string): void {
+  const foldersEl = elFileList.querySelector<HTMLElement>('.lib-folders-section');
+  if (foldersEl) {
+    if (folderPath) {
+      const target = Array.from(foldersEl.querySelectorAll<HTMLElement>('.lib-group')).find(
+        (el) => el.dataset.folderPath === folderPath,
+      );
+      if (target) {
+        const bottom = target.offsetTop + target.offsetHeight;
+        foldersEl.scrollTop = Math.max(0, bottom - foldersEl.clientHeight);
+      } else {
+        foldersEl.scrollTop = foldersEl.scrollHeight;
+      }
+    } else {
+      foldersEl.scrollTop = foldersEl.scrollHeight;
+    }
+  }
+  const filesEl = elFileList.querySelector<HTMLElement>('.lib-files-section');
+  if (filesEl && !folderPath) {
+    filesEl.scrollTop = 0;
+  }
+}
+
 function toggleLibraryFolder(path: string): void {
   const folder = state.library.find((x) => x.path === path && x.kind === 'folder');
   if (!folder) return;
@@ -711,7 +740,7 @@ function toggleLibraryFolder(path: string): void {
   savePrefs(state);
   renderFileSidebar();
   if (!folder.collapsed) {
-    elFileList.scrollTop = elFileList.scrollHeight;
+    scrollFileSections(path);
   }
   if (!folder.collapsed && !folderDocsCache.has(path)) {
     void bridge
@@ -719,7 +748,7 @@ function toggleLibraryFolder(path: string): void {
       .then((docs) => {
         folderDocsCache.set(path, docs);
         renderFileSidebar();
-        elFileList.scrollTop = elFileList.scrollHeight;
+        scrollFileSections(path);
       })
       .catch(() => {
         folderDocsCache.set(path, []);
@@ -810,6 +839,7 @@ async function addFolderToLibrary(
   savePrefs(state);
   applyPanelState();
   renderFileSidebar();
+  scrollFileSections(folderPath);
 
   const shouldOpen = autoOpen === 'always' || (autoOpen === 'if-virtual' && state.readonly);
   const first = pickPreferredDoc(docs);
@@ -834,6 +864,8 @@ async function createNewDoc(): Promise<void> {
       await setMode('split', true);
       if (state.sidebarOpen && state.filesSectionOpen) {
         renderFileSidebar();
+        const filesEl = elFileList.querySelector<HTMLElement>('.lib-files-section');
+        if (filesEl) filesEl.scrollTop = 0;
       }
       showToast(`已新建 ${pathBaseName(created)}`, 1800);
     }
@@ -902,6 +934,8 @@ async function openFilePicker(): Promise<void> {
       await loadDocument(picked, true);
       if (state.sidebarOpen && state.filesSectionOpen) {
         renderFileSidebar();
+        const filesEl = elFileList.querySelector<HTMLElement>('.lib-files-section');
+        if (filesEl) filesEl.scrollTop = 0;
       }
     }
   } catch (err) {
@@ -1177,10 +1211,42 @@ async function refreshDocList(force = false): Promise<void> {
   renderFileSidebar();
 }
 
+let lastNativeGlassKey = '';
+let glassSyncSeq = 0;
+
+function syncNativeWindowGlass(force = false): void {
+  const resolved = resolveTheme(state.theme);
+  const clearStyle = state.glass && state.glassClarity >= GLASS_CLEAR_THRESHOLD;
+  const key = `${state.glass ? '1' : '0'}:${clearStyle ? 'c' : 'r'}:${state.theme}:${resolved}`;
+  if (!force && key === lastNativeGlassKey) return;
+  lastNativeGlassKey = key;
+  const seq = ++glassSyncSeq;
+  const enabled = state.glass;
+  void bridge.setWindowGlass(enabled, state.theme, resolved, clearStyle).then((nativeActive) => {
+    if (seq !== glassSyncSeq) return;
+    document.documentElement.dataset.glassSurface = enabled
+      ? nativeActive
+        ? 'native'
+        : 'css'
+      : 'off';
+  });
+}
+
 function setTheme(theme: ThemeChoice): void {
   state.theme = theme;
   applyVisualPrefs(state);
+  syncNativeWindowGlass();
   enhancer.setThemeKind(elArticle, themeKindOf(theme));
+}
+
+function toggleGlass(next?: boolean): void {
+  const target = typeof next === 'boolean' ? next : !state.glass;
+  if (state.glass === target) return;
+  state.glass = target;
+  applyVisualPrefs(state);
+  syncNativeWindowGlass();
+  syncSettingsControls();
+  showToast(target ? '已开启液态玻璃质感' : '已关闭液态玻璃质感', 1400);
 }
 
 function cycleTheme(): void {
@@ -1194,13 +1260,33 @@ function cycleTheme(): void {
   showToast(`主题 · ${next.label}${detail}`);
 }
 
+function safeDecodeURIComponent(input: string): string {
+  try {
+    return decodeURIComponent(input);
+  } catch {
+    return input;
+  }
+}
+
+function normalizeAnchorSlug(id: string): string {
+  return id.trim().replace(/^-+|-+$/g, '').toLowerCase();
+}
+
 function jumpToHeading(id: string, line?: number): void {
   if (state.mode === 'edit' && line && line > 0) {
     editor?.scrollToLine(line);
     editor?.focus();
     return;
   }
-  const target = document.getElementById(id);
+  let target = document.getElementById(id);
+  if (!target) {
+    const wanted = normalizeAnchorSlug(id);
+    if (wanted) {
+      target =
+        cachedHeadings.find((h) => normalizeAnchorSlug(h.id) === wanted) ??
+        null;
+    }
+  }
   if (target) {
     target.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
@@ -1331,9 +1417,9 @@ function toggleSidebar(force?: boolean): void {
   applyPanelState();
   if (state.sidebarOpen && state.filesSectionOpen) {
     renderFileSidebar();
-    elFileList.scrollTop = elFileList.scrollHeight;
+    scrollFileSections();
     void refreshDocList(false).then(() => {
-      elFileList.scrollTop = elFileList.scrollHeight;
+      scrollFileSections();
     });
   }
 }
@@ -1349,9 +1435,9 @@ function toggleFilesSection(force?: boolean): void {
   applyPanelState();
   if (state.sidebarOpen && state.filesSectionOpen) {
     renderFileSidebar();
-    elFileList.scrollTop = elFileList.scrollHeight;
+    scrollFileSections();
     void refreshDocList(false).then(() => {
-      elFileList.scrollTop = elFileList.scrollHeight;
+      scrollFileSections();
     });
   }
 }
@@ -1545,6 +1631,10 @@ function syncSettingsControls(): void {
     });
   });
 
+  elSetGlass.checked = state.glass;
+  elSetGlassClarityRow.hidden = !state.glass;
+  elSetGlassClarity.value = String(state.glassClarity);
+  elSetGlassClarityVal.textContent = `${state.glassClarity}%`;
   elSetBodyFontSelect.value = currentBodyFontSelectValue();
   elSetMonoFontSelect.value = state.monoFont || 'auto';
   elSetLigatures.checked = state.fontLigatures;
@@ -1739,6 +1829,29 @@ function bindSettingsControls(): void {
     });
   });
 
+  elSetGlass.addEventListener('change', () => {
+    toggleGlass(elSetGlass.checked);
+  });
+
+  // 拖动时仅实时改 CSS 变量（0 IPC / 0 磁盘写入 / 0 重建原生玻璃视图），松手后再持久化与按需切换 Clear 材质
+  elSetGlassClarity.addEventListener('input', () => {
+    const val = Math.round(Number(elSetGlassClarity.value));
+    if (Number.isNaN(val)) return;
+    state.glassClarity = Math.max(0, Math.min(100, val));
+    elSetGlassClarityVal.textContent = `${state.glassClarity}%`;
+    applyGlassClarityVars(state.glassClarity);
+  });
+
+  elSetGlassClarity.addEventListener('change', () => {
+    const val = Math.round(Number(elSetGlassClarity.value));
+    if (Number.isNaN(val)) return;
+    state.glassClarity = Math.max(0, Math.min(100, val));
+    elSetGlassClarityVal.textContent = `${state.glassClarity}%`;
+    applyGlassClarityVars(state.glassClarity);
+    savePrefs(state);
+    syncNativeWindowGlass();
+  });
+
   elSetBodyFontSelect.addEventListener('change', () => {
     const val = elSetBodyFontSelect.value.trim();
     if (val.startsWith('preset:')) {
@@ -1838,6 +1951,7 @@ function bindSettingsControls(): void {
 
   elBtnResetPrefs.addEventListener('click', () => {
     resetPrefsToDefault(state);
+    syncNativeWindowGlass();
     applyPanelState();
     enhancer.setThemeKind(elArticle, themeKindOf(state.theme));
     editor?.setVimEnabled(state.vimEnabled);
@@ -2133,6 +2247,13 @@ async function openCommandPalette(): Promise<void> {
       keywords: `theme color ${t.id}`,
       run: () => setTheme(t.id),
     })),
+    {
+      group: '潜艇主题与排印',
+      label: state.glass ? '关闭液态玻璃质感' : '开启液态玻璃质感',
+      sub: state.glass ? 'Liquid Glass · 已开启' : 'Liquid Glass',
+      keywords: 'glass liquid vibrancy translucent 玻璃 透明 磨砂 舷窗',
+      run: () => toggleGlass(),
+    },
     {
       group: '潜艇主题与排印',
       label: '正文字体 · Maple Mono NF CN',
@@ -2587,11 +2708,6 @@ function bindEvents(): void {
       return;
     }
 
-    if (target instanceof HTMLImageElement) {
-      lightbox.openImage(target.src, target.alt || '图片预览');
-      return;
-    }
-
     if (target instanceof HTMLInputElement && target.type === 'checkbox') {
       if (state.readonly) {
         e.preventDefault();
@@ -2615,6 +2731,8 @@ function bindEvents(): void {
       return;
     }
 
+    // Check enclosing <a href> BEFORE <img> so clicking linked images/badges follows the link
+    // cleanly instead of both opening the lightbox and hijacking the WebView navigation.
     const link = target.closest<HTMLAnchorElement>('a[href]');
     if (link) {
       const href = (link.getAttribute('href') ?? '').trim();
@@ -2624,10 +2742,10 @@ function bindEvents(): void {
       }
       if (href.startsWith('#')) {
         e.preventDefault();
-        jumpToHeading(decodeURIComponent(href.slice(1)));
+        jumpToHeading(safeDecodeURIComponent(href.slice(1)));
         return;
       }
-      if (/^https?:\/\//i.test(href)) {
+      if (/^(https?:\/\/|mailto:)/i.test(href)) {
         e.preventDefault();
         void bridge.openExternalUrl(href).catch(() => {
           window.open(href, '_blank', 'noopener,noreferrer');
@@ -2635,20 +2753,28 @@ function bindEvents(): void {
         return;
       }
       const [filePart, hashPart] = href.split('#');
-      if (/\.(md|markdown|mdx)$/i.test(filePart)) {
+      const cleanFile = filePart.split('?')[0];
+      if (/\.(md|markdown|mdx)$/i.test(cleanFile)) {
         e.preventDefault();
-        void loadDocument(decodeURIComponent(filePart), true)
+        const decodedFile = safeDecodeURIComponent(cleanFile);
+        void loadDocument(decodedFile, true)
           .then((doc) => {
-            if (doc && hashPart) jumpToHeading(decodeURIComponent(hashPart));
+            if (doc && hashPart) jumpToHeading(safeDecodeURIComponent(hashPart));
           })
           .catch(() => {
-            showToast(`未找到文档: ${decodeURIComponent(filePart)}`, 2400);
+            showToast(`未找到文档: ${decodedFile}`, 2400);
           });
         return;
       }
       // Prevent Tauri WebView from navigating away on non-Markdown relative links (e.g. ./LICENSE).
       e.preventDefault();
       showToast('应用内仅支持跳转 Markdown 文档', 1800);
+      return;
+    }
+
+    if (target instanceof HTMLImageElement) {
+      lightbox.openImage(target.src, target.alt || '图片预览');
+      return;
     }
   });
 
@@ -3047,6 +3173,7 @@ function bindEvents(): void {
 
 async function bootstrap(): Promise<void> {
   applyVisualPrefs(state);
+  syncNativeWindowGlass(true);
   applyPanelState();
   localizeShortcutsForPlatform();
   bindEvents();
@@ -3056,6 +3183,7 @@ async function bootstrap(): Promise<void> {
   colorQuery?.addEventListener('change', () => {
     if (state.theme !== 'auto') return;
     applyVisualPrefs(state);
+    syncNativeWindowGlass();
     enhancer.setThemeKind(elArticle, themeKindOf('auto'));
   });
 
@@ -3064,6 +3192,11 @@ async function bootstrap(): Promise<void> {
     const cliTheme = normalizeThemeChoice(initial?.config.initialTheme);
     if (cliTheme) {
       setTheme(cliTheme);
+    }
+    if (typeof initial?.config.initialGlass === 'boolean') {
+      state.glass = initial.config.initialGlass;
+      applyVisualPrefs(state);
+      syncNativeWindowGlass(true);
     }
     if (initial?.config.initialMode === 'edit' || initial?.config.initialMode === 'split') {
       await setMode(initial.config.initialMode, false);

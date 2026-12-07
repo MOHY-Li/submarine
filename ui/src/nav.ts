@@ -291,8 +291,17 @@ export function renderLibraryList(
   currentPath: string,
   handlers: LibraryHandlers,
 ): void {
+  const prevFoldersScroll =
+    listEl.querySelector<HTMLElement>('.lib-folders-section')?.scrollTop ?? null;
+  const prevFilesScroll =
+    listEl.querySelector<HTMLElement>('.lib-files-section')?.scrollTop ?? null;
+
   listEl.innerHTML = '';
-  const hasLibrary = data.folders.length > 0 || data.files.length > 0;
+  listEl.classList.remove('has-both-sections');
+
+  const hasFolders = data.folders.length > 0;
+  const hasDirectFiles = data.files.length > 0;
+  const hasLibrary = hasFolders || hasDirectFiles;
   // Only auto-list current document's directory when the user's library is empty.
   const showCurrentDir = !hasLibrary && data.currentDirDocs.length > 0;
 
@@ -305,102 +314,94 @@ export function renderLibraryList(
   }
 
   const frag = document.createDocumentFragment();
+  let foldersSection: HTMLDivElement | null = null;
+  let filesSection: HTMLDivElement | null = null;
 
-  if (showCurrentDir) {
-    if (hasLibrary) {
-      const label = document.createElement('div');
-      label.className = 'lib-section-label';
-      label.textContent = data.currentDirName ? `当前目录 · ${data.currentDirName}` : '当前目录';
-      frag.appendChild(label);
+  // 1. Folders sit in an independent upper scroll zone so expanding a large folder
+  //    scrolls within its own region and NEVER pushes direct opened files out of view.
+  if (hasFolders) {
+    foldersSection = document.createElement('div');
+    foldersSection.className = 'lib-folders-section';
+    for (const group of data.folders) {
+      const wrap = document.createElement('div');
+      wrap.className = `lib-group${group.item.collapsed ? ' is-collapsed' : ''}`;
+      wrap.dataset.folderPath = group.item.path;
+
+      const header = document.createElement('div');
+      header.className = 'lib-folder-header';
+      header.title = group.item.path;
+      header.setAttribute('role', 'button');
+      header.setAttribute('aria-expanded', String(!group.item.collapsed));
+
+      header.innerHTML =
+        '<svg class="lib-chevron" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5 6 7.5l3-3"/></svg>' +
+        '<svg class="lib-folder-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.3 1.4h5.3A1.2 1.2 0 0 1 14 5.6v6.2A1.2 1.2 0 0 1 12.8 13H3.2A1.2 1.2 0 0 1 2 11.8z"/></svg>';
+
+      const title = document.createElement('span');
+      title.className = 'lib-folder-name';
+      title.textContent = group.item.name;
+      header.appendChild(title);
+
+      const count = document.createElement('span');
+      count.className = 'lib-folder-count';
+      count.textContent = String(group.docs.length);
+      header.appendChild(count);
+
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'lib-remove-btn';
+      rm.title = '移除文件夹（不删除本地文件）';
+      rm.setAttribute('aria-label', `移除文件夹 ${group.item.name}`);
+      rm.textContent = '✕';
+      rm.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        handlers.onRemoveItem(group.item.path);
+      });
+      header.appendChild(rm);
+
+      header.addEventListener('click', () => {
+        handlers.onToggleFolder(group.item.path);
+      });
+      wrap.appendChild(header);
+
+      const children = document.createElement('div');
+      children.className = 'lib-folder-children';
+      if (group.docs.length === 0) {
+        const none = document.createElement('div');
+        none.className = 'lib-folder-empty';
+        none.textContent = '暂无 Markdown 文件';
+        children.appendChild(none);
+      } else {
+        for (const doc of group.docs) {
+          const slash = doc.relPath.lastIndexOf('/');
+          children.appendChild(
+            createFileRow({
+              name: doc.name,
+              sub: slash > 0 ? doc.relPath.slice(0, slash) : undefined,
+              title: doc.relPath,
+              active: doc.path === currentPath,
+              onOpen: () => handlers.onOpen(doc.path),
+            }),
+          );
+        }
+      }
+      wrap.appendChild(children);
+      foldersSection.appendChild(wrap);
     }
-    for (const doc of data.currentDirDocs) {
-      const slash = doc.relPath.lastIndexOf('/');
-      frag.appendChild(
-        createFileRow({
-          name: doc.name,
-          sub: slash > 0 ? doc.relPath.slice(0, slash) : undefined,
-          title: doc.relPath,
-          active: doc.path === currentPath,
-          onOpen: () => handlers.onOpen(doc.path),
-        }),
-      );
-    }
+    frag.appendChild(foldersSection);
   }
 
-  if (data.files.length > 0) {
-    if (data.folders.length > 0 || showCurrentDir) {
-      const label = document.createElement('div');
-      label.className = 'lib-section-label';
-      label.textContent = '已添加文件';
-      frag.appendChild(label);
-    }
-    for (const file of data.files) {
-      frag.appendChild(
-        createFileRow({
-          name: file.name,
-          sub: parentDirLabel(file.path) || undefined,
-          title: file.path,
-          active: file.path === currentPath,
-          onOpen: () => handlers.onOpen(file.path),
-          onRemove: () => handlers.onRemoveItem(file.path),
-        }),
-      );
-    }
-  }
+  // 2. Direct opened files (or fallback current dir) stay anchored at the bottom right above
+  //    the「文件」header so they remain completely visible and unsquished at all times.
+  if (hasDirectFiles || showCurrentDir) {
+    filesSection = document.createElement('div');
+    filesSection.className = 'lib-files-section';
 
-  for (const group of data.folders) {
-    const wrap = document.createElement('div');
-    wrap.className = `lib-group${group.item.collapsed ? ' is-collapsed' : ''}`;
-
-    const header = document.createElement('div');
-    header.className = 'lib-folder-header';
-    header.title = group.item.path;
-    header.setAttribute('role', 'button');
-    header.setAttribute('aria-expanded', String(!group.item.collapsed));
-
-    header.innerHTML =
-      '<svg class="lib-chevron" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5 6 7.5l3-3"/></svg>' +
-      '<svg class="lib-folder-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.3 1.4h5.3A1.2 1.2 0 0 1 14 5.6v6.2A1.2 1.2 0 0 1 12.8 13H3.2A1.2 1.2 0 0 1 2 11.8z"/></svg>';
-
-    const title = document.createElement('span');
-    title.className = 'lib-folder-name';
-    title.textContent = group.item.name;
-    header.appendChild(title);
-
-    const count = document.createElement('span');
-    count.className = 'lib-folder-count';
-    count.textContent = String(group.docs.length);
-    header.appendChild(count);
-
-    const rm = document.createElement('button');
-    rm.type = 'button';
-    rm.className = 'lib-remove-btn';
-    rm.title = '移除文件夹（不删除本地文件）';
-    rm.setAttribute('aria-label', `移除文件夹 ${group.item.name}`);
-    rm.textContent = '✕';
-    rm.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      handlers.onRemoveItem(group.item.path);
-    });
-    header.appendChild(rm);
-
-    header.addEventListener('click', () => {
-      handlers.onToggleFolder(group.item.path);
-    });
-    wrap.appendChild(header);
-
-    const children = document.createElement('div');
-    children.className = 'lib-folder-children';
-    if (group.docs.length === 0) {
-      const none = document.createElement('div');
-      none.className = 'lib-folder-empty';
-      none.textContent = '暂无 Markdown 文件';
-      children.appendChild(none);
-    } else {
-      for (const doc of group.docs) {
+    if (showCurrentDir) {
+      for (const doc of data.currentDirDocs) {
         const slash = doc.relPath.lastIndexOf('/');
-        children.appendChild(
+        filesSection.appendChild(
           createFileRow({
             name: doc.name,
             sub: slash > 0 ? doc.relPath.slice(0, slash) : undefined,
@@ -410,12 +411,40 @@ export function renderLibraryList(
           }),
         );
       }
+    } else if (hasDirectFiles) {
+      if (hasFolders) {
+        const label = document.createElement('div');
+        label.className = 'lib-section-label';
+        label.textContent = '已添加文件';
+        filesSection.appendChild(label);
+      }
+      for (const file of data.files) {
+        filesSection.appendChild(
+          createFileRow({
+            name: file.name,
+            sub: parentDirLabel(file.path) || undefined,
+            title: file.path,
+            active: file.path === currentPath,
+            onOpen: () => handlers.onOpen(file.path),
+            onRemove: () => handlers.onRemoveItem(file.path),
+          }),
+        );
+      }
     }
-    wrap.appendChild(children);
-    frag.appendChild(wrap);
+    frag.appendChild(filesSection);
   }
 
+  if (hasFolders && hasDirectFiles) {
+    listEl.classList.add('has-both-sections');
+  }
   listEl.appendChild(frag);
+
+  if (foldersSection && prevFoldersScroll !== null) {
+    foldersSection.scrollTop = prevFoldersScroll;
+  }
+  if (filesSection && prevFilesScroll !== null) {
+    filesSection.scrollTop = prevFilesScroll;
+  }
 }
 
 /* ---------- 页内搜索高亮 ---------- */

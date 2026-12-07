@@ -525,6 +525,36 @@ body.is-spotlight .article > .is-target-locked {
   box-shadow: var(--shadow-float);
 }
 
+/* 带链接的徽章、同段落并排多图与定宽透明 SVG Logo 保持自然内联与无边框排版 */
+.article a img,
+.article p > img:not(:only-child) {
+  display: inline-block;
+  vertical-align: middle;
+  margin: 2px 3px;
+  border: 0;
+  border-radius: 4px;
+  box-shadow: none;
+}
+
+.article a img {
+  cursor: pointer;
+}
+
+.article a img:hover,
+.article p > img:not(:only-child):hover {
+  box-shadow: none;
+}
+
+.article img[src*=".svg" i][width] {
+  border: 0;
+  box-shadow: none;
+  border-radius: 0;
+}
+
+.article img[src*=".svg" i][width]:hover {
+  box-shadow: none;
+}
+
 /* Mermaid 图表容器 */
 .article .mermaid-block {
   position: relative;
@@ -643,6 +673,35 @@ mark.sub-find-hit.is-current {
   flex-wrap: wrap;
   justify-content: space-between;
   gap: 8px;
+}
+
+/* 液态玻璃模式下的正文卡片光学分层（纯轻量着色与 1px 高光描边，绝不叠加 backdrop-filter） */
+:root[data-glass="on"] .article .code-block,
+:root[data-glass="on"] .article .table-wrap,
+:root[data-glass="on"] .article .mermaid-block,
+:root[data-glass="on"] .article details {
+  background: var(--glass-surface-card);
+  border-color: var(--glass-border);
+  box-shadow:
+    var(--shadow-sm),
+    inset 0 1px 0 var(--glass-rim-subtle);
+}
+
+:root[data-glass="on"] .article .code-header,
+:root[data-glass="on"] .article thead th {
+  background: var(--glass-surface-card-head);
+  border-bottom-color: var(--glass-border);
+}
+
+:root[data-glass="on"] .article .callout {
+  background: color-mix(in srgb, var(--callout-color) 10%, var(--glass-surface-card));
+  border-color: color-mix(in srgb, var(--callout-color) 28%, var(--glass-border));
+  box-shadow: inset 0 1px 0 var(--glass-rim-subtle);
+}
+
+:root[data-glass="on"] .article :not(pre) > code {
+  background: color-mix(in srgb, var(--accent) 10%, var(--glass-surface-card));
+  border-color: var(--glass-border);
 }
 
 /* 精排打印导出 PDF */

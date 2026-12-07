@@ -163,3 +163,85 @@
   --callout-danger: #df6f75;
   --callout-quote: #8490a0;
 }
+
+/* 液态玻璃光学材质变量（与 4 套配色正交，--glass-t / --glass-k 实时插值，零 DOM 滤镜滥用） */
+:root[data-glass="on"],
+:root[data-glass="on"][data-theme="abyss"] {
+  --fg-muted: #a6b9cb;
+  --fg-subtle: #7d94aa;
+  --glass-sidebar: rgb(11 18 26 / calc(0.32 - var(--glass-t, 0.5) * 0.28));
+  --glass-topbar: rgb(11 18 26 / calc(0.48 - var(--glass-t, 0.5) * 0.38));
+  --glass-canvas: rgb(11 18 24 / calc(0.92 - var(--glass-k, 0.35) * 0.68));
+  --glass-editor: rgb(8 14 20 / calc(0.94 - var(--glass-k, 0.35) * 0.66));
+  --glass-surface-card: rgba(255, 255, 255, 0.048);
+  --glass-surface-card-head: rgba(255, 255, 255, 0.036);
+  --glass-pill: rgba(18, 28, 39, 0.56);
+  --glass-thumb: rgba(255, 255, 255, 0.14);
+  --glass-sheet: rgba(15, 23, 33, 0.78);
+  --glass-border: rgba(255, 255, 255, 0.14);
+  --glass-rim: rgba(255, 255, 255, 0.24);
+  --glass-rim-subtle: rgba(255, 255, 255, 0.08);
+  --glass-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0 var(--glass-rim);
+}
+
+:root[data-glass="on"][data-theme="trench"] {
+  --fg-muted: #a0abb9;
+  --fg-subtle: #788596;
+  --glass-sidebar: rgb(7 10 15 / calc(0.4 - var(--glass-t, 0.5) * 0.34));
+  --glass-topbar: rgb(7 10 15 / calc(0.56 - var(--glass-t, 0.5) * 0.44));
+  --glass-canvas: rgb(8 11 15 / calc(0.94 - var(--glass-k, 0.35) * 0.66));
+  --glass-editor: rgb(6 9 12 / calc(0.96 - var(--glass-k, 0.35) * 0.64));
+  --glass-surface-card: rgba(255, 255, 255, 0.042);
+  --glass-surface-card-head: rgba(255, 255, 255, 0.032);
+  --glass-pill: rgba(14, 19, 27, 0.62);
+  --glass-thumb: rgba(255, 255, 255, 0.12);
+  --glass-sheet: rgba(11, 15, 22, 0.8);
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --glass-rim: rgba(255, 255, 255, 0.2);
+  --glass-rim-subtle: rgba(255, 255, 255, 0.07);
+  --glass-shadow:
+    0 16px 40px rgba(0, 0, 0, 0.44),
+    inset 0 1px 0 var(--glass-rim);
+}
+
+:root[data-glass="on"][data-theme="surface"] {
+  --fg-muted: #394d5f;
+  --fg-subtle: #586c7e;
+  --glass-sidebar: rgb(255 255 255 / calc(0.58 - var(--glass-t, 0.5) * 0.48));
+  --glass-topbar: rgb(255 255 255 / calc(0.68 - var(--glass-t, 0.5) * 0.52));
+  --glass-canvas: rgb(248 250 252 / calc(0.94 - var(--glass-k, 0.35) * 0.64));
+  --glass-editor: rgb(243 247 250 / calc(0.96 - var(--glass-k, 0.35) * 0.62));
+  --glass-surface-card: rgba(255, 255, 255, 0.6);
+  --glass-surface-card-head: rgba(255, 255, 255, 0.38);
+  --glass-pill: rgba(255, 255, 255, 0.66);
+  --glass-thumb: rgba(255, 255, 255, 0.88);
+  --glass-sheet: rgba(252, 254, 255, 0.82);
+  --glass-border: rgba(21, 34, 46, 0.12);
+  --glass-rim: rgba(255, 255, 255, 0.92);
+  --glass-rim-subtle: rgba(255, 255, 255, 0.56);
+  --glass-shadow:
+    0 12px 32px rgba(15, 28, 42, 0.12),
+    inset 0 1px 0 var(--glass-rim);
+}
+
+:root[data-glass="on"][data-theme="logbook"] {
+  --fg-muted: #4b443c;
+  --fg-subtle: #6c6256;
+  --glass-sidebar: rgb(250 244 234 / calc(0.64 - var(--glass-t, 0.5) * 0.5));
+  --glass-topbar: rgb(250 245 236 / calc(0.72 - var(--glass-t, 0.5) * 0.52));
+  --glass-canvas: rgb(250 246 239 / calc(0.95 - var(--glass-k, 0.35) * 0.61));
+  --glass-editor: rgb(246 241 232 / calc(0.96 - var(--glass-k, 0.35) * 0.58));
+  --glass-surface-card: rgba(255, 252, 246, 0.6);
+  --glass-surface-card-head: rgba(245, 238, 226, 0.46);
+  --glass-pill: rgba(252, 248, 241, 0.72);
+  --glass-thumb: rgba(255, 253, 248, 0.9);
+  --glass-sheet: rgba(252, 248, 241, 0.86);
+  --glass-border: rgba(36, 32, 28, 0.12);
+  --glass-rim: rgba(255, 252, 246, 0.9);
+  --glass-rim-subtle: rgba(255, 252, 246, 0.54);
+  --glass-shadow:
+    0 12px 32px rgba(36, 32, 28, 0.12),
+    inset 0 1px 0 var(--glass-rim);
+}

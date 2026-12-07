@@ -7,7 +7,7 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 
-use crate::render::{RenderedDoc, fnv1a64_hex, render_markdown};
+use crate::render::{RenderedDoc, fnv1a64_hex, render_markdown_with_scope, scope_tag_for_dir};
 
 const MAX_SELF_WRITE_RECORDS: usize = 8;
 const SELF_WRITE_TTL: Duration = Duration::from_millis(2500);
@@ -122,8 +122,11 @@ impl DocWatcher {
 
                 let mtime = async_file_mtime(&pending_path).await;
                 let raw_clone = raw.clone();
-                let Ok(rendered) =
-                    tokio::task::spawn_blocking(move || render_markdown(&raw_clone)).await
+                let scope_tag = pending_path.parent().and_then(scope_tag_for_dir);
+                let Ok(rendered) = tokio::task::spawn_blocking(move || {
+                    render_markdown_with_scope(&raw_clone, scope_tag.as_deref())
+                })
+                .await
                 else {
                     continue;
                 };

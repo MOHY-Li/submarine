@@ -20,7 +20,7 @@
         "minWidth": 720,
         "minHeight": 500,
         "visible": true,
-        "backgroundColor": "#0b1218",
+        "transparent": true,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
         "dragDropEnabled": true

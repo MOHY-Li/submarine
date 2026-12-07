@@ -43,6 +43,7 @@ export interface RenderedDoc {
 export interface AppConfig {
   initialMode: string;
   initialTheme: string | null;
+  initialGlass: boolean | null;
   version: string;
   platform: string;
 }
@@ -125,6 +126,12 @@ export interface HostBridge {
   checkUpdate(): Promise<UpdateInfo>;
   installUpdate(assetUrl: string, assetName: string, checksumUrl?: string | null): Promise<string>;
   openExternalUrl(url: string): Promise<void>;
+  setWindowGlass(
+    enabled: boolean,
+    themeChoice: string,
+    resolvedTheme: string,
+    clearStyle?: boolean,
+  ): Promise<boolean>;
   showWindow(): Promise<void>;
   setWindowTitle(title: string): Promise<void>;
   onDocChange(cb: (ev: DocUpdateEvent) => void): () => void;
@@ -211,6 +218,24 @@ export class TauriBridge implements HostBridge {
 
   async openExternalUrl(url: string): Promise<void> {
     return invoke<void>('open_external_url', { url });
+  }
+
+  async setWindowGlass(
+    enabled: boolean,
+    themeChoice: string,
+    resolvedTheme: string,
+    clearStyle = false,
+  ): Promise<boolean> {
+    try {
+      return await invoke<boolean>('set_window_glass', {
+        enabled,
+        themeChoice,
+        resolvedTheme,
+        clearStyle,
+      });
+    } catch {
+      return false;
+    }
   }
 
   async showWindow(): Promise<void> {
